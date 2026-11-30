@@ -40,12 +40,12 @@ export async function readStationEcg(
 ): Promise<StationEcgSample> {
   onProgress?.({
     message:
-      "Encienda el MD100C_P y ponga los dedos. El minuto empieza cuando la señal esté estable.",
+      "Encienda el MD100C_P y ponga los dedos. Los 30 s empiezan cuando la señal esté estable.",
     wave: [],
   });
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 220000);
+  const timer = setTimeout(() => ctrl.abort(), 160000);
   const poll = setInterval(() => {
     void (async () => {
       try {
@@ -66,7 +66,7 @@ export async function readStationEcg(
             : undefined;
         onProgress?.({
           message: data.message,
-          wave: prepareWaveForDisplay(raw, 3600, rate),
+          wave: prepareWaveForDisplay(raw, 1800, rate),
           phase: data.phase,
           sampleRateHz: rate,
         });
@@ -94,7 +94,7 @@ export async function readStationEcg(
     if (!res.ok || !data.ok) {
       throw new Error(
         data.error ||
-          "Sin lectura del MD100C_P. Mantenga el dedo ~1 minuto y toque Ya terminó.",
+          "Sin lectura del MD100C_P. Mantenga el dedo ~30 s y toque Ya terminó.",
       );
     }
     const rhythm =
@@ -109,7 +109,7 @@ export async function readStationEcg(
       data.sampleRateHz < 200
         ? data.sampleRateHz
         : undefined;
-    const wave = prepareWaveForDisplay(raw, 3600, rate);
+    const wave = prepareWaveForDisplay(raw, 1800, rate);
     onProgress?.({ message: rhythm, wave, sampleRateHz: rate });
     return {
       rhythm,
@@ -140,11 +140,11 @@ export async function readStationEcg(
 
 /**
  * Tubería de display/cribado: strip ~34 + IIR clínico (señal real limpia).
- * maxPoints ~3600 cubre ~1 min @ 60 Hz.
+ * maxPoints ~1800 cubre ~30 s @ 60 Hz.
  */
 export function prepareWaveForDisplay(
   raw: number[],
-  maxPoints = 3600,
+  maxPoints = 1800,
   sampleRateHz?: number,
 ): number[] {
   const pts = preprocessEcgWave(raw, { sampleRateHz });

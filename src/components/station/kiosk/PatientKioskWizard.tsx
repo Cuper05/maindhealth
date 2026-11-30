@@ -1649,7 +1649,7 @@ export function PatientKioskWizard() {
         screen.flags.includes("poor_signal")
       ) {
         const msg =
-          "Señal insuficiente — repita con dedos firmes en las placas ~1 minuto.";
+          "Señal insuficiente — repita con dedos firmes en las placas ~30 s.";
         setEcgStatusMsg(msg);
         setError(msg);
         setDeviceStatus("retry");
@@ -3178,7 +3178,7 @@ export function PatientKioskWizard() {
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
           capturingLabel="Ya terminó"
-          captureHelp="Encienda el MD100C_P y ponga los dedos. El minuto de captura empieza cuando la señal esté estable. El pulso lo tomamos con el oxímetro. El cribado no es un diagnóstico."
+          captureHelp="Encienda el MD100C_P y ponga los dedos. Los 30 s de captura empiezan cuando la señal esté estable. El pulso lo tomamos con el oxímetro. El cribado no es un diagnóstico."
           capturing={ecgCapturing}
           captureCanConfirm
           hideGuideWhenReading
@@ -3223,7 +3223,7 @@ export function PatientKioskWizard() {
             ) : null
           }
           onSimulate={() => {
-            const wave = buildSyntheticEcgWave(3600, 72);
+            const wave = buildSyntheticEcgWave(1800, 72);
             setEcgWave(wave);
             const oxHr = Number(vitalsDraft.heartRate);
             const screen = analyzeEcgWave(wave, {

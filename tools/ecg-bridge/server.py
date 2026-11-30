@@ -32,17 +32,17 @@ from bleak import BleakClient
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("ECG_BRIDGE_PORT", "3928"))
 TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip()
-READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "210000"))
+READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "150000"))
 # Segundos de captura UNA VEZ que la señal está estable (no desde la conexión).
-MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "60"))
-# Debe verse estable este tiempo continuo antes de arrancar el reloj de 60 s.
+MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "30"))
+# Debe verse estable este tiempo continuo antes de arrancar el reloj de 30 s.
 STABLE_CONFIRM_SEC = float(os.environ.get("ECG_STABLE_CONFIRM_SEC", "1.5"))
 # Alineado al mínimo de cribado (~90 pts post-strip) para no cerrar con buffers inútiles.
 MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "90"))
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
-# ~60 s @ ~60 Hz (más margen tras strip del ~34).
-WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "4800"))
-WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "3600"))
+# ~30 s @ ~60 Hz (más margen tras strip del ~34).
+WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "2400"))
+WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "1800"))
 
 # Comandos de activación (mismos que ecg.py / script de estación).
 ACTIVATE_COMMANDS = [
@@ -254,7 +254,7 @@ async def measure_once() -> dict[str, Any]:
 
             set_progress(
                 "measure",
-                "Conectado. Coloque los dedos; el minuto empieza cuando la señal esté estable.",
+                "Conectado. Coloque los dedos; los 30 s empiezan cuando la señal esté estable.",
             )
             await _subscribe_all(client)
             await asyncio.sleep(0.8)
@@ -286,7 +286,7 @@ async def measure_once() -> dict[str, Any]:
                 looks_ok = _wave_looks_stable(wave_snap, recent_growth)
 
                 if measure_stable_since is None:
-                    # Aún no arrancó el reloj de 60 s: esperar señal estable continua.
+                    # Aún no arrancó el reloj de 30 s: esperar señal estable continua.
                     if looks_ok:
                         if candidate_stable_since is None:
                             candidate_stable_since = now
@@ -301,7 +301,7 @@ async def measure_once() -> dict[str, Any]:
                             unstable_since = None
                             set_progress(
                                 "measure",
-                                "Señal estable. Capturando 1 minuto… mantenga los dedos.",
+                                "Señal estable. Capturando 30 s… mantenga los dedos.",
                             )
                     else:
                         candidate_stable_since = None
@@ -318,13 +318,13 @@ async def measure_once() -> dict[str, Any]:
                         if unstable_since is None:
                             unstable_since = now
                         elif now - unstable_since >= 2.0:
-                            # Perdió contacto ~2 s: reinicia el minuto.
+                            # Perdió contacto ~2 s: reinicia los 30 s.
                             measure_stable_since = None
                             candidate_stable_since = None
                             unstable_since = None
                             set_progress(
                                 "measure",
-                                "Señal inestable — recoloque dedos; el minuto se reinicia.",
+                                "Señal inestable — recoloque dedos; los 30 s se reinician.",
                             )
                             await asyncio.sleep(0.25)
                             continue
@@ -366,7 +366,7 @@ async def measure_once() -> dict[str, Any]:
             if total < MIN_WAVE_POINTS:
                 raise RuntimeError(
                     "Trazado insuficiente del MD100C_P. "
-                    "Mantenga los dedos firmes en las placas ~1 minuto y toque Ya terminó."
+                    "Mantenga los dedos firmes en las placas ~30 s y toque Ya terminó."
                 )
 
             rhythm = "Trazado ECG registrado (MD100C_P)"
@@ -479,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
                 rr = spb / sample_rate
                 t_r = min(0.3, rr * 0.34)
                 t_p, t_q, t_s, t_t = t_r - 0.18, t_r - 0.022, t_r + 0.028, t_r + 0.24
-                for i in range(3600):
+                for i in range(1800):
                     t = (i % spb) / sample_rate
                     y = 512.0
                     y += _lobe(t, t_p, 0.05, 28.0)
