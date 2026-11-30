@@ -30,17 +30,30 @@ describe("filterEcgClinical", () => {
     expect(filtRms).toBeLessThan(rawRms * 0.35);
   });
 
-  it("conserva energía ~5 Hz (banda útil) a 60 Hz", () => {
+  it("conserva energía ~2 Hz (ritmo) a 60 Hz", () => {
     const fs = 60;
-    const n = fs * 5;
+    const n = fs * 6;
     const wave: number[] = [];
     for (let i = 0; i < n; i++) {
-      wave.push(80 * Math.sin((2 * Math.PI * 5 * i) / fs));
+      wave.push(80 * Math.sin((2 * Math.PI * 2 * i) / fs));
     }
     const filtered = filterEcgClinical(wave, fs);
-    const rawRms = toneRms(wave.slice(fs), fs, 5);
-    const filtRms = toneRms(filtered.slice(fs), fs, 5);
+    const rawRms = toneRms(wave.slice(fs), fs, 2);
+    const filtRms = toneRms(filtered.slice(fs), fs, 2);
     expect(filtRms).toBeGreaterThan(rawRms * 0.35);
+  });
+
+  it("atenúa HF ~25 Hz (modo muscle)", () => {
+    const fs = 60;
+    const n = fs * 5;
+    const tone: number[] = [];
+    for (let i = 0; i < n; i++) {
+      tone.push(100 * Math.sin((2 * Math.PI * 25 * i) / fs));
+    }
+    const filtered = filterEcgClinical(tone, fs);
+    const rawRms = toneRms(tone.slice(fs), fs, 25);
+    const filtRms = toneRms(filtered.slice(fs), fs, 25);
+    expect(filtRms).toBeLessThan(rawRms * 0.2);
   });
 
   it("atenúa dentado Nyquist (alternancia sample-a-sample)", () => {

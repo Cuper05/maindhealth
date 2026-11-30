@@ -310,7 +310,8 @@ export function buildDisplaySinusFromSamples(
   opts?: { sampleRateHz?: number; fallbackBpm?: number },
 ): number[] {
   const sampleRate = opts?.sampleRateHz ?? 60;
-  const pts = prepareWaveForDisplay(raw);
+  // Demo-only: strip sin filtro muscle (el kiosko ya no usa esta vista).
+  const pts = stripProtocolConstant(raw.filter((n) => Number.isFinite(n)));
   if (pts.length === 0) return [];
 
   const { peaks, baseline } = findRealRPeaks(pts, sampleRate);
