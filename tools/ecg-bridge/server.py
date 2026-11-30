@@ -33,7 +33,10 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("ECG_BRIDGE_PORT", "3928"))
 TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip()
 READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "150000"))
-MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "28"))
+# Segundos de captura UNA VEZ que la señal está estable (no desde la conexión).
+MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "30"))
+# Debe verse estable este tiempo continuo antes de arrancar el reloj de 30 s.
+STABLE_CONFIRM_SEC = float(os.environ.get("ECG_STABLE_CONFIRM_SEC", "1.5"))
 # Alineado al mínimo de cribado (~90 pts post-strip) para no cerrar con buffers inútiles.
 MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "90"))
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
@@ -82,6 +85,21 @@ def get_progress() -> dict[str, Any]:
         else:
             out["wave"] = []
         return out
+
+
+def _wave_looks_stable(wave: list[int], recent_growth: int) -> bool:
+    """Heurística local: hay flujo reciente y amplitud útil (no plana / no silencio)."""
+    if recent_growth < 3:
+        return False
+    if len(wave) < 48:
+        return False
+    tail = wave[-min(80, len(wave)) :]
+    span = max(tail) - min(tail)
+    if span < 8:
+        return False
+    mean = sum(tail) / len(tail)
+    var = sum((x - mean) ** 2 for x in tail) / len(tail)
+    return var >= 2.0
 
 
 def _strip_protocol_constant(pts: list[int]) -> list[int]:
@@ -236,7 +254,7 @@ async def measure_once() -> dict[str, Any]:
 
             set_progress(
                 "measure",
-                "Conectado. Dedos en las placas del MD100C_P ~30 s. Luego toque Ya terminó.",
+                "Conectado. Coloque los dedos; los 30 s empiezan cuando la señal esté estable.",
             )
             await _subscribe_all(client)
             await asyncio.sleep(0.8)
@@ -244,30 +262,93 @@ async def measure_once() -> dict[str, Any]:
 
             started = time.monotonic()
             last_tick = -1
+            last_n = 0
+            candidate_stable_since: float | None = None
+            measure_stable_since: float | None = None
+            unstable_since: float | None = None
             while time.monotonic() < deadline:
                 done = False
                 with _lock:
                     done = _patient_done
                     n = _wave_total
-                elapsed = time.monotonic() - started
-                tick = int(elapsed)
+                    wave_snap = list(_wave_samples)
+                now = time.monotonic()
+                recent_growth = max(0, n - last_n)
+                last_n = n
+                elapsed_total = now - started
+                tick = int(elapsed_total)
 
                 if done:
                     with _lock:
                         _patient_done = False
                     break
 
-                # Auto-cierra con trazado suficiente (sin FC: eso es del oxímetro).
-                if elapsed >= MIN_MEASURE_SEC and n >= MIN_WAVE_POINTS:
-                    set_progress("measure", f"Trazado listo ({n} puntos). Cerrando…")
-                    break
+                looks_ok = _wave_looks_stable(wave_snap, recent_growth)
 
-                if tick != last_tick and tick % 5 == 0:
-                    last_tick = tick
-                    set_progress(
-                        "measure",
-                        f"Midiendo MD100C_P… {tick} s · {n} puntos de onda. Dedos en placas; luego Ya terminó.",
-                    )
+                if measure_stable_since is None:
+                    # Aún no arrancó el reloj de 30 s: esperar señal estable continua.
+                    if looks_ok:
+                        if candidate_stable_since is None:
+                            candidate_stable_since = now
+                        elif now - candidate_stable_since >= STABLE_CONFIRM_SEC:
+                            # Arranca captura limpia desde señal estable.
+                            with _lock:
+                                _wave_samples.clear()
+                                _wave_total = 0
+                                _wave_t0 = time.monotonic()
+                            last_n = 0
+                            measure_stable_since = now
+                            unstable_since = None
+                            set_progress(
+                                "measure",
+                                "Señal estable. Capturando 30 s… mantenga los dedos.",
+                            )
+                    else:
+                        candidate_stable_since = None
+                        if tick != last_tick and tick % 3 == 0:
+                            last_tick = tick
+                            set_progress(
+                                "measure",
+                                "Esperando señal estable… presione dedos con firmeza.",
+                            )
+                else:
+                    if looks_ok:
+                        unstable_since = None
+                    else:
+                        if unstable_since is None:
+                            unstable_since = now
+                        elif now - unstable_since >= 2.0:
+                            # Perdió contacto ~2 s: reinicia los 30 s.
+                            measure_stable_since = None
+                            candidate_stable_since = None
+                            unstable_since = None
+                            set_progress(
+                                "measure",
+                                "Señal inestable — recoloque dedos; los 30 s se reinician.",
+                            )
+                            await asyncio.sleep(0.25)
+                            continue
+
+                    if measure_stable_since is None:
+                        await asyncio.sleep(0.25)
+                        continue
+
+                    stable_elapsed = now - measure_stable_since
+                    if stable_elapsed >= MIN_MEASURE_SEC and n >= MIN_WAVE_POINTS:
+                        set_progress(
+                            "measure",
+                            f"Trazado listo ({n} puntos, {int(stable_elapsed)} s estables). Cerrando…",
+                        )
+                        break
+
+                    sec = int(stable_elapsed)
+                    if sec != last_tick and (sec % 5 == 0 or sec < 3):
+                        last_tick = sec
+                        set_progress(
+                            "measure",
+                            f"Señal estable… {sec}/{int(MIN_MEASURE_SEC)} s. Mantenga los dedos.",
+                        )
+
                 await asyncio.sleep(0.25)
             else:
                 raise RuntimeError(
