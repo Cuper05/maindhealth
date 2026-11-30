@@ -10,7 +10,6 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildSyntheticEcgWave,
-  buildDisplaySinusFromSamples,
 } from "@/lib/kiosk/station-ecg";
 import {
   analyzeEcgWave,
@@ -369,7 +368,7 @@ export function PatientKioskWizard() {
   const tempCaptureLock = useRef(false);
   const [ecgStatusMsg, setEcgStatusMsg] = useState<string>("");
   const [ecgCapturing, setEcgCapturing] = useState(false);
-  /** Onda real (cribado). La UI siempre muestra vista paciente sinusal. */
+  /** Onda real preprocesada (vista + cribado). */
   const [ecgWave, setEcgWave] = useState<number[]>([]);
   const ecgCaptureLock = useRef(false);
   const ecgSampleRateRef = useRef<number | undefined>(undefined);
@@ -1641,6 +1640,7 @@ export function PatientKioskWizard() {
       const screen = analyzeEcgWave(wave, {
         oximeterHr: Number.isFinite(oxHr) ? oxHr : null,
         sampleRateHz: sample.sampleRateHz ?? ecgSampleRateRef.current,
+        alreadyPreprocessed: true,
       });
 
       // No aceptar trazados poor: obligar a repetir.
@@ -3185,18 +3185,12 @@ export function PatientKioskWizard() {
           illustrationSlot={
             ecgCapturing ? (
               <EcgWaveform
-                samples={
-                  ecgWave.length > 0
-                    ? buildDisplaySinusFromSamples(ecgWave, {
-                        sampleRateHz: ecgSampleRateRef.current,
-                      })
-                    : ecgWave
-                }
+                samples={ecgWave}
                 live
                 liveWindow={240}
                 height={260}
                 className="min-h-0 flex-1"
-                label="Vista paciente (sinusal)"
+                label="ECG (señal filtrada)"
                 variant="paper"
               />
             ) : undefined
@@ -3212,14 +3206,12 @@ export function PatientKioskWizard() {
                 />
                 {ecgWave.length > 0 ? (
                   <EcgWaveform
-                    samples={buildDisplaySinusFromSamples(ecgWave, {
-                      sampleRateHz: ecgSampleRateRef.current,
-                    })}
+                    samples={ecgWave}
                     live={false}
                     liveWindow={240}
                     height={220}
                     className="min-h-0 flex-1"
-                    label="Vista paciente (sinusal)"
+                    label="ECG (señal filtrada)"
                     variant="paper"
                   />
                 ) : null}

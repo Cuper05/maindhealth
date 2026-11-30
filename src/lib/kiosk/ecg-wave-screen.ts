@@ -3,6 +3,8 @@
  * Ayuda no diagnóstica para el médico — no sustituye interpretación clínica.
  */
 
+import { preprocessEcgWave } from "./ecg-preprocess";
+
 export type EcgWaveQuality = "good" | "fair" | "poor";
 
 export type EcgScreenFlag =
@@ -56,6 +58,8 @@ export const ECG_SCREEN_THRESHOLDS = {
 export type AnalyzeEcgWaveOptions = {
   sampleRateHz?: number;
   oximeterHr?: number | null;
+  /** Si true, la entrada ya pasó por preprocessEcgWave (no refiltrar). */
+  alreadyPreprocessed?: boolean;
 };
 
 function mean(xs: number[]): number {
@@ -76,50 +80,16 @@ function median(xs: number[]): number {
   return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
-function movingAverage(samples: number[], window: number): number[] {
-  const w = Math.max(3, window | 0);
-  const half = Math.floor(w / 2);
-  const out: number[] = [];
-  for (let i = 0; i < samples.length; i++) {
-    let sum = 0;
-    let n = 0;
-    for (let j = i - half; j <= i + half; j++) {
-      if (j < 0 || j >= samples.length) continue;
-      sum += samples[j]!;
-      n++;
-    }
-    out.push(sum / n);
-  }
-  return out;
-}
-
-/** Señal centrada (resta media móvil lenta = high-pass suave). */
-function detrend(samples: number[], sampleRateHz: number): number[] {
-  const win = Math.max(5, Math.round(sampleRateHz * 0.45));
-  const baseline = movingAverage(samples, win);
-  return samples.map((v, i) => v - baseline[i]!);
-}
-
 /**
- * Prepara la señal para detección de picos:
- * detrend (quita deriva) + media móvil corta (quita HF / ruido de dedos).
+ * Picos R aproximados sobre señal ya filtrada (IIR clínico):
+ * máximos locales sobre umbral adaptativo, distancia mín. ~0.28 s.
  */
-function bandpassForPeaks(samples: number[], sampleRateHz: number): number[] {
-  const detrended = detrend(samples, sampleRateHz);
-  const lpWin = Math.max(3, Math.round(sampleRateHz * 0.045));
-  return movingAverage(detrended, lpWin);
-}
-
-/**
- * Picos R aproximados: máximos locales sobre umbral adaptativo,
- * con distancia mínima ~0.28 s (FC máx ~214).
- */
-function findPeaks(detrended: number[], sampleRateHz: number): number[] {
+function findPeaks(filtered: number[], sampleRateHz: number): number[] {
   // Con buffer corto (tras filtrar ~34) no exigir 1 s completo.
-  if (detrended.length < Math.max(40, Math.round(sampleRateHz * 0.6))) return [];
+  if (filtered.length < Math.max(40, Math.round(sampleRateHz * 0.6))) return [];
 
   // Solo picos positivos fuertes (R); evita contar P/T como latido.
-  const positives = detrended.filter((v) => v > 0);
+  const positives = filtered.filter((v) => v > 0);
   if (positives.length < 8) return [];
   const peakFloor = Math.max(
     percentile(positives, 88) * 0.55,
@@ -128,10 +98,15 @@ function findPeaks(detrended: number[], sampleRateHz: number): number[] {
   const minDist = Math.max(8, Math.round(sampleRateHz * 0.32)); // ~187 lpm máx
 
   const candidates: { i: number; v: number }[] = [];
-  for (let i = 2; i < detrended.length - 2; i++) {
-    const v = detrended[i]!;
+  for (let i = 2; i < filtered.length - 2; i++) {
+    const v = filtered[i]!;
     if (v < peakFloor) continue;
-    if (v >= detrended[i - 1]! && v >= detrended[i + 1]! && v >= detrended[i - 2]! && v >= detrended[i + 2]!) {
+    if (
+      v >= filtered[i - 1]! &&
+      v >= filtered[i + 1]! &&
+      v >= filtered[i - 2]! &&
+      v >= filtered[i + 2]!
+    ) {
       candidates.push({ i, v });
     }
   }
@@ -202,8 +177,16 @@ export function analyzeEcgWave(
   options: AnalyzeEcgWaveOptions = {},
 ): EcgWaveScreenResult {
   const sampleRateHz = options.sampleRateHz ?? DEFAULT_SAMPLE_RATE_HZ;
-  const samples = (samplesInput ?? []).filter((n) => Number.isFinite(n));
+  const finite = (samplesInput ?? []).filter((n) => Number.isFinite(n));
   const disclaimerEs = ECG_SCREEN_DISCLAIMER;
+
+  // Misma tubería clínica que la vista (salvo si ya vino preprocesada).
+  const samples = options.alreadyPreprocessed
+    ? finite
+    : preprocessEcgWave(finite, {
+        sampleRateHz,
+        alreadyStripped: false,
+      });
 
   if (samples.length < MIN_SAMPLES_FOR_SCREEN) {
     return {
@@ -216,8 +199,7 @@ export function analyzeEcgWave(
     };
   }
 
-  const filtered = bandpassForPeaks(samples, sampleRateHz);
-  const peaks = findPeaks(filtered, sampleRateHz);
+  const peaks = findPeaks(samples, sampleRateHz);
   const quality = assessQuality(samples, peaks, sampleRateHz);
 
   if (quality === "poor") {
@@ -344,7 +326,11 @@ export function assessLiveEcgContact(
       message: "Esperando señal… mantenga los dedos en las placas",
     };
   }
-  const r = analyzeEcgWave(pts, options);
+  // En kiosko la onda live ya viene de prepareWaveForDisplay (filtrada).
+  const r = analyzeEcgWave(pts, {
+    ...options,
+    alreadyPreprocessed: options.alreadyPreprocessed ?? true,
+  });
   if (r.quality === "poor" || pts.length < MIN_SAMPLES_FOR_SCREEN) {
     return {
       quality: "poor",

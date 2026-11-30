@@ -39,7 +39,7 @@ export function EcgScreenChips({
   flagsCsv?: string | null;
   estimatedHr?: string | null;
   compact?: boolean;
-  /** Si la UI muestra el sinusal paciente (el cribado sigue siendo del trazado real). */
+  /** Vista paciente con onda real filtrada (mismo preproceso que el cribado). */
   patientViewActive?: boolean;
 }) {
   const flags = parseEcgFlagsCsv(flagsCsv);
@@ -73,7 +73,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista paciente (sinusal); el cribado automático usa el trazado real."
+          ? " Vista paciente: onda real con filtro clínico (no es un ritmo simulado)."
           : null}
       </p>
     </div>
