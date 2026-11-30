@@ -15,24 +15,25 @@ describe("stripProtocolConstant", () => {
   });
 });
 
-/** Onda ~60 Hz (tasa post-filtro MD100C) con latidos a `bpm`. */
+/** Onda ~60 Hz (tasa post-filtro MD100C) con latidos a `bpm` (QRS ancho ~80 ms). */
 function syntheticAtBpm(bpm: number, seconds = 20, sampleRate = 60): number[] {
   const n = seconds * sampleRate;
   const samplesPerBeat = Math.max(8, Math.round((60 / bpm) * sampleRate));
+  const qrsHalf = Math.max(2, Math.round(sampleRate * 0.04));
   const out: number[] = [];
   for (let i = 0; i < n; i++) {
     const phase = i % samplesPerBeat;
     let y = 500;
-    const r0 = Math.floor(samplesPerBeat * 0.22);
-    const r1 = Math.floor(samplesPerBeat * 0.3);
-    const rPeak = Math.floor((r0 + r1) / 2);
-    if (phase >= r0 && phase <= r1) {
-      y += phase === rPeak ? 220 : 80;
-    } else if (phase > r1 && phase < r1 + 4) {
-      y -= 40;
-    } else if (phase > samplesPerBeat * 0.5 && phase < samplesPerBeat * 0.72) {
-      const u = (phase - samplesPerBeat * 0.5) / (samplesPerBeat * 0.22);
-      y += 35 * Math.sin(u * Math.PI);
+    const rPeak = Math.floor(samplesPerBeat * 0.26);
+    const dR = Math.abs(phase - rPeak);
+    if (dR <= qrsHalf) {
+      const u = 1 - dR / qrsHalf;
+      y += 220 * u * u;
+    } else if (phase > rPeak + qrsHalf && phase < rPeak + qrsHalf + 4) {
+      y -= 35;
+    } else if (phase > samplesPerBeat * 0.55 && phase < samplesPerBeat * 0.7) {
+      const u = (phase - samplesPerBeat * 0.55) / (samplesPerBeat * 0.15);
+      y += 18 * Math.sin(u * Math.PI);
     }
     y += Math.sin(i / 25) * 3;
     out.push(y);
@@ -48,12 +49,15 @@ function irregularWave(seconds = 25, sampleRate = 60): number[] {
   const gaps = [0.45, 0.9, 0.55, 1.1, 0.5, 0.95, 0.48, 1.05, 0.52, 0.88, 0.6, 1.0];
   let gapIdx = 0;
   let nextPeak = Math.round(gaps[0]! * sampleRate);
+  const qrsHalf = Math.max(2, Math.round(sampleRate * 0.04));
   while (t < total) {
     let y = 500 + Math.sin(t / 20) * 4;
-    if (t === nextPeak || (t > nextPeak && t < nextPeak + 2)) {
-      y += t === nextPeak + 1 ? 240 : 90;
+    const dR = Math.abs(t - nextPeak);
+    if (dR <= qrsHalf) {
+      const u = 1 - dR / qrsHalf;
+      y += 240 * u * u;
     }
-    if (t === nextPeak + 2) {
+    if (t === nextPeak + qrsHalf) {
       gapIdx = (gapIdx + 1) % gaps.length;
       nextPeak += Math.round(gaps[gapIdx]! * sampleRate);
     }
@@ -104,7 +108,7 @@ describe("analyzeEcgWave", () => {
   });
 
   it("bradicardia estimada < 60 (protocolo adulto)", () => {
-    const r = analyzeEcgWave(syntheticAtBpm(42, 30));
+    const r = analyzeEcgWave(buildSyntheticEcgWave(60 * 30, 48));
     expect(r.quality).not.toBe("poor");
     expect(r.flags).toContain("bradycardia");
     expect(r.estimatedHr).not.toBeNull();

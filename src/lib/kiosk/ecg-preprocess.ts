@@ -1,8 +1,11 @@
 /**
  * Preprocesamiento clínico de ECG (MD100C_P / ChoiceMMed).
- * Strip del canal ~34 + IIR biquad (transformada Z / bilineal):
- *   HP ~0.5 Hz → LP ~min(40, 0.4·fs) Hz → notch 60 Hz (si fs lo permite).
+ * Strip del canal ~34 + limpieza anti-spike + IIR (Z / bilineal):
+ *   mediana → anti-Nyquist → HP ~0.5 Hz → LP cascada ~12 Hz → MA corta.
  * Señal real limpia — no sustituye morfología por un template.
+ *
+ * A ~60 Hz (Nyquist 30) un LP “40 Hz” casi no suaviza; por eso el corte
+ * de monitorización se fija ~12 Hz (conserva QRS, mata el dentado HF).
  */
 
 export type EcgPreprocessOptions = {
@@ -13,7 +16,8 @@ export type EcgPreprocessOptions = {
 
 const DEFAULT_FS = 60;
 const HP_HZ = 0.5;
-const LP_HZ = 40;
+/** Banda de monitorización limpia (finger ECG); QRS sigue visible. */
+const LP_HZ = 12;
 const NOTCH_HZ = 60;
 /** Q Butterworth ≈ 1/√2. */
 const BUTTER_Q = 1 / Math.SQRT2;
@@ -78,6 +82,58 @@ export function stripProtocolConstant(raw: number[]): number[] {
     if (cleaned.length >= 2) return cleaned;
   }
   return pts;
+}
+
+/** Mediana móvil (odd window) — rechaza spikes de contacto/BLE. */
+export function medianFilter(samples: number[], window = 5): number[] {
+  const w = Math.max(3, window | 0);
+  const odd = w % 2 === 1 ? w : w + 1;
+  const half = Math.floor(odd / 2);
+  const out = new Array<number>(samples.length);
+  const buf = new Array<number>(odd);
+  for (let i = 0; i < samples.length; i++) {
+    let n = 0;
+    for (let j = i - half; j <= i + half; j++) {
+      const idx = j < 0 ? 0 : j >= samples.length ? samples.length - 1 : j;
+      buf[n++] = samples[idx]!;
+    }
+    buf.length = n;
+    buf.sort((a, b) => a - b);
+    out[i] = buf[Math.floor(n / 2)]!;
+  }
+  return out;
+}
+
+/**
+ * Media de 2 taps: mata oscilación a Nyquist (diente de sierra sample-a-sample)
+ * típica si queda residuo del canal intercalado.
+ */
+export function antiNyquistAverage(samples: number[]): number[] {
+  if (samples.length < 2) return samples.slice();
+  const out = new Array<number>(samples.length);
+  out[0] = samples[0]!;
+  for (let i = 1; i < samples.length; i++) {
+    out[i] = 0.5 * (samples[i]! + samples[i - 1]!);
+  }
+  return out;
+}
+
+/** Media móvil corta (FIR) para remate visual sin inventar latidos. */
+export function movingAverage(samples: number[], window: number): number[] {
+  const w = Math.max(3, window | 0);
+  const half = Math.floor(w / 2);
+  const out = new Array<number>(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    let sum = 0;
+    let n = 0;
+    for (let j = i - half; j <= i + half; j++) {
+      if (j < 0 || j >= samples.length) continue;
+      sum += samples[j]!;
+      n++;
+    }
+    out[i] = sum / n;
+  }
+  return out;
 }
 
 /** Direct Form II Transposed — H(z) = (b0 + b1 z⁻¹ + b2 z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²). */
@@ -158,8 +214,7 @@ function notchFilter(fs: number, f0: number, q = NOTCH_Q): BiquadCoeffs {
 
 /**
  * Cadena clínica sobre muestras ya numéricas (idealmente post-strip).
- * A ~60 Hz (Nyquist 30): LP se satura a 0.4·fs; notch 60 Hz solo si fs ≥ ~132.
- * Padding causal con el primer valor para reducir el transitorio del IIR.
+ * Padding causal + mediana + anti-Nyquist + HP/LP cascada + MA.
  */
 export function filterEcgClinical(
   samples: number[],
@@ -168,21 +223,30 @@ export function filterEcgClinical(
   if (samples.length < 8) return samples.slice();
   const fs = Math.max(20, Math.min(500, sampleRateHz));
   const nyquist = fs / 2;
-  const pad = Math.min(samples.length, Math.round(fs * 1.2));
-  const x0 = samples[0]!;
-  const padded = new Array<number>(pad + samples.length);
+
+  // 1) Mediana corta: quita spikes sin aplanar el QRS.
+  let y = medianFilter(samples, 5);
+  // 2) Anti-diente de sierra a fs/2.
+  y = antiNyquistAverage(y);
+
+  const pad = Math.min(y.length, Math.round(fs * 1.2));
+  const x0 = y[0]!;
+  const padded = new Array<number>(pad + y.length);
   for (let i = 0; i < pad; i++) padded[i] = x0;
-  for (let i = 0; i < samples.length; i++) padded[pad + i] = samples[i]!;
+  for (let i = 0; i < y.length; i++) padded[pad + i] = y[i]!;
 
   const hpCut = Math.min(HP_HZ, nyquist * 0.05);
-  let y = applyBiquad(
+  y = applyBiquad(
     padded,
     butterworthHighpass(fs, Math.max(0.05, hpCut)),
   );
 
-  const lpCut = Math.min(LP_HZ, nyquist * 0.8);
+  // LP cascada (4º orden efectivo) ~12 Hz — mata el dentado de la captura.
+  const lpCut = Math.min(LP_HZ, nyquist * 0.4);
   if (lpCut > hpCut * 2) {
-    y = applyBiquad(y, butterworthLowpass(fs, lpCut));
+    const lp = butterworthLowpass(fs, lpCut);
+    y = applyBiquad(y, lp);
+    y = applyBiquad(y, lp);
   }
 
   // Notch 60 Hz solo si hay margen espectral (p. ej. fs ≥ 130).
@@ -190,7 +254,11 @@ export function filterEcgClinical(
     y = applyBiquad(y, notchFilter(fs, NOTCH_HZ));
   }
 
-  return y.slice(pad);
+  y = y.slice(pad);
+
+  // Remate FIR ~80 ms (sigue siendo la misma señal).
+  const maWin = Math.max(3, Math.round(fs * 0.08));
+  return movingAverage(y, maWin);
 }
 
 /**
