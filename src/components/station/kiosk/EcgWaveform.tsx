@@ -275,23 +275,22 @@ export function EcgWaveform({
       }
       seenLenRef.current = samples.length;
 
-      // Misma tubería: (suavizar opcional) → ventana o completa → autoscale → trazo.
+      // Suavizado visual ligero encima del IIR (no inventa latidos).
       let frame: number[];
       if (live) {
-        const soft = paper
-          ? samples.slice(-cols)
-          : softenMonitorWave(samples.slice(-cols));
+        const soft = softenMonitorWave(
+          samples.slice(-cols),
+          paper ? 7 : 5,
+        );
         const pad = Math.max(0, cols - soft.length);
         frame = [
           ...Array.from({ length: pad }, () => Number.NaN),
           ...soft,
         ];
-      } else if (paper) {
-        // Más densidad para no aplastar el QRS al ver el minuto completo.
-        frame = downsampleEven(samples, Math.min(samples.length, cols * 4));
       } else {
-        const soft = softenMonitorWave(samples);
-        frame = downsampleEven(soft, Math.min(soft.length, cols * 2));
+        const soft = softenMonitorWave(samples, paper ? 7 : 5);
+        const dens = paper ? cols * 3 : cols * 2;
+        frame = downsampleEven(soft, Math.min(soft.length, dens));
       }
 
       autoscale(frame);

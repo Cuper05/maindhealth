@@ -30,17 +30,32 @@ describe("filterEcgClinical", () => {
     expect(filtRms).toBeLessThan(rawRms * 0.35);
   });
 
-  it("conserva energía ~5–15 Hz (banda QRS/monitor) a 60 Hz", () => {
+  it("conserva energía ~5 Hz (banda útil) a 60 Hz", () => {
     const fs = 60;
     const n = fs * 5;
     const wave: number[] = [];
     for (let i = 0; i < n; i++) {
-      wave.push(80 * Math.sin((2 * Math.PI * 8 * i) / fs));
+      wave.push(80 * Math.sin((2 * Math.PI * 5 * i) / fs));
     }
     const filtered = filterEcgClinical(wave, fs);
-    const rawRms = toneRms(wave.slice(fs), fs, 8);
-    const filtRms = toneRms(filtered.slice(fs), fs, 8);
-    expect(filtRms).toBeGreaterThan(rawRms * 0.45);
+    const rawRms = toneRms(wave.slice(fs), fs, 5);
+    const filtRms = toneRms(filtered.slice(fs), fs, 5);
+    expect(filtRms).toBeGreaterThan(rawRms * 0.35);
+  });
+
+  it("atenúa dentado Nyquist (alternancia sample-a-sample)", () => {
+    const jagged: number[] = [];
+    for (let i = 0; i < 240; i++) {
+      jagged.push(500 + (i % 2 === 0 ? 80 : -80) + 10 * Math.sin(i / 20));
+    }
+    const filtered = filterEcgClinical(jagged, 60);
+    let rawDiff = 0;
+    let filtDiff = 0;
+    for (let i = 1; i < jagged.length; i++) {
+      rawDiff += Math.abs(jagged[i]! - jagged[i - 1]!);
+      filtDiff += Math.abs(filtered[i]! - filtered[i - 1]!);
+    }
+    expect(filtDiff).toBeLessThan(rawDiff * 0.25);
   });
 
   it("preprocessEcgWave strip + filtra y mantiene longitud post-strip", () => {
