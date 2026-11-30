@@ -104,13 +104,33 @@ function trimSettling(samples: number[], sampleRateHz: number): number[] {
 }
 
 /**
- * Pan–Tompkins ligero sobre señal filtrada:
- * derivada → cuadrado → media móvil (~150 ms) → picos con refractario ~0.28 s.
+ * Lead de dedos a menudo viene con QRS invertido.
+ * Si las excursiones negativas dominan, volvemos la polaridad para buscar R.
  */
-function findPeaks(filtered: number[], sampleRateHz: number): number[] {
-  if (filtered.length < Math.max(40, Math.round(sampleRateHz * 0.6))) return [];
+function orientForRPeaks(samples: number[]): number[] {
+  let pos = 0;
+  let neg = 0;
+  for (const v of samples) {
+    if (v > 0) pos = Math.max(pos, v);
+    else if (v < 0) neg = Math.max(neg, -v);
+  }
+  if (neg > pos * 1.15) return samples.map((v) => -v);
+  return samples;
+}
 
+/**
+ * Pan–Tompkins ligero + polaridad automática (MD100C_P lead de dedos).
+ * Fallback: máximos locales en |señal| si el detector energético encuentra poco.
+ */
+function findPeaks(filteredIn: number[], sampleRateHz: number): number[] {
+  if (filteredIn.length < Math.max(40, Math.round(sampleRateHz * 0.6))) {
+    return [];
+  }
+
+  const filtered = orientForRPeaks(filteredIn);
   const n = filtered.length;
+  const minDist = Math.max(8, Math.round(sampleRateHz * 0.3)); // ~200 lpm máx
+
   const deriv = new Array<number>(n);
   deriv[0] = 0;
   for (let i = 1; i < n; i++) {
@@ -118,7 +138,7 @@ function findPeaks(filtered: number[], sampleRateHz: number): number[] {
   }
   const squared = deriv.map((v) => v * v);
 
-  const integWin = Math.max(3, Math.round(sampleRateHz * 0.15));
+  const integWin = Math.max(3, Math.round(sampleRateHz * 0.12));
   const half = Math.floor(integWin / 2);
   const integ = new Array<number>(n);
   for (let i = 0; i < n; i++) {
@@ -133,13 +153,13 @@ function findPeaks(filtered: number[], sampleRateHz: number): number[] {
   }
 
   const positives = integ.filter((v) => v > 0);
-  if (positives.length < 8) return [];
-  // Umbral alto: evita contar P/T (energía menor que el QRS).
+  if (positives.length < 8) return findPeaksFallback(filtered, sampleRateHz, minDist);
+
+  // Umbral más permisivo que diagnóstico: lead de dedos tiene SNR bajo.
   const thr = Math.max(
-    percentile(positives, 90) * 0.55,
-    median(positives) * 2.2,
+    percentile(positives, 85) * 0.4,
+    median(positives) * 1.6,
   );
-  const minDist = Math.max(10, Math.round(sampleRateHz * 0.32)); // ~187 lpm máx
 
   const candidates: { i: number; v: number }[] = [];
   for (let i = 2; i < n - 2; i++) {
@@ -164,12 +184,11 @@ function findPeaks(filtered: number[], sampleRateHz: number): number[] {
   }
   chosen.sort((a, b) => a - b);
 
-  // Refina al máximo de la onda original (±50 ms) y exige R positiva fuerte.
   const halfRefine = Math.max(2, Math.round(sampleRateHz * 0.05));
   const origPos = filtered.filter((v) => v > 0);
   const ampFloor =
     origPos.length >= 8
-      ? Math.max(percentile(origPos, 88) * 0.35, median(origPos) * 1.1)
+      ? Math.max(percentile(origPos, 80) * 0.25, median(origPos) * 0.7)
       : 0;
 
   const refined: number[] = [];
@@ -191,7 +210,50 @@ function findPeaks(filtered: number[], sampleRateHz: number): number[] {
       refined.push(bestI);
     }
   }
+
+  const expectedMin = Math.max(
+    3,
+    Math.floor((n / sampleRateHz) * 0.4),
+  );
+  if (refined.length < expectedMin) {
+    const fb = findPeaksFallback(filtered, sampleRateHz, minDist);
+    return fb.length > refined.length ? fb : refined.sort((a, b) => a - b);
+  }
   return refined.sort((a, b) => a - b);
+}
+
+/** Máximos locales fuertes en la onda (tras orientar polaridad). */
+function findPeaksFallback(
+  oriented: number[],
+  sampleRateHz: number,
+  minDist: number,
+): number[] {
+  const n = oriented.length;
+  const pos = oriented.filter((v) => v > 0);
+  if (pos.length < 8) return [];
+  const floor = Math.max(
+    percentile(pos, 82) * 0.4,
+    median(pos) + 0.4 * std(pos),
+  );
+  const cands: { i: number; v: number }[] = [];
+  for (let i = 2; i < n - 2; i++) {
+    const v = oriented[i]!;
+    if (v < floor) continue;
+    if (
+      v >= oriented[i - 1]! &&
+      v >= oriented[i + 1]! &&
+      v >= oriented[i - 2]! &&
+      v >= oriented[i + 2]!
+    ) {
+      cands.push({ i, v });
+    }
+  }
+  cands.sort((a, b) => b.v - a.v);
+  const out: number[] = [];
+  for (const c of cands) {
+    if (out.every((p) => Math.abs(p - c.i) >= minDist)) out.push(c.i);
+  }
+  return out.sort((a, b) => a - b);
 }
 
 /** RR fisiológicos (s) entre picos. */
@@ -232,13 +294,14 @@ function assessQuality(
     if (nearClip / samples.length > 0.12) return "poor";
   }
 
-  const expectedMinPeaks = Math.max(2, Math.floor(durationSec * 0.5));
+  // Lead de dedos: aceptar menos latidos que un ECG diagnóstico.
+  const expectedMinPeaks = Math.max(2, Math.floor(durationSec * 0.35));
   if (peaks.length < expectedMinPeaks) return "poor";
   if (rrClean.length < 2) return "poor";
 
   const expectedNominal = durationSec * (72 / 60);
-  if (peaks.length < expectedNominal * 0.3 || rrClean.length < 3) return "fair";
-  if (s < 2) return "fair";
+  if (peaks.length < expectedNominal * 0.25 || rrClean.length < 3) return "fair";
+  if (s < 1.5) return "fair";
   return "good";
 }
 
@@ -303,12 +366,18 @@ export function analyzeEcgWave(
   }
 
   if (quality === "poor" && estimatedHr == null) {
+    const why =
+      peaks.length < 2
+        ? "no se detectaron latidos claros (ruido o contacto)"
+        : peaks.length < 4
+          ? `solo ${peaks.length} latidos detectados`
+          : "trazado demasiado irregular o ruidoso para FC";
     return {
       quality,
       estimatedHr: null,
       peakCount: peaks.length,
       flags: ["poor_signal"],
-      summaryEs: "Señal de mala calidad — repetir con dedos firmes en las placas",
+      summaryEs: `Señal insuficiente — ${why}. Repita con dedos firmes ~30 s`,
       disclaimerEs,
     };
   }
@@ -433,23 +502,29 @@ export function assessLiveEcgContact(
   });
   const hrTip =
     r.estimatedHr != null ? ` · FC est. ~${r.estimatedHr} lpm` : "";
+  const beatTip =
+    r.peakCount > 0 ? ` · ${r.peakCount} lat.` : "";
   if (r.quality === "poor" || pts.length < MIN_SAMPLES_FOR_SCREEN) {
+    const tip =
+      r.peakCount < 2
+        ? "poco contacto o mucho ruido — recoloque dedos"
+        : "pocos latidos aún — mantenga presión firme";
     return {
       quality: "poor",
       peakCount: r.peakCount,
-      message: `Señal débil — presione los dedos con firmeza${hrTip}`,
+      message: `${tip}${beatTip}${hrTip}`,
     };
   }
   if (r.quality === "fair") {
     return {
       quality: "fair",
       peakCount: r.peakCount,
-      message: `Señal aceptable — mantenga la posición${hrTip}`,
+      message: `Señal aceptable — mantenga la posición${beatTip}${hrTip}`,
     };
   }
   return {
     quality: "good",
     peakCount: r.peakCount,
-    message: `Capturando — puede tocar Ya terminó${hrTip}`,
+    message: `Capturando — puede tocar Ya terminó${beatTip}${hrTip}`,
   };
 }
