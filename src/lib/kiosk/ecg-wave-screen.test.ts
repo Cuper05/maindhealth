@@ -108,7 +108,7 @@ describe("analyzeEcgWave", () => {
   });
 
   it("bradicardia estimada < 60 (protocolo adulto)", () => {
-    const r = analyzeEcgWave(buildSyntheticEcgWave(60 * 30, 48));
+    const r = analyzeEcgWave(syntheticAtBpm(48, 30));
     expect(r.quality).not.toBe("poor");
     expect(r.flags).toContain("bradycardia");
     expect(r.estimatedHr).not.toBeNull();
@@ -154,6 +154,17 @@ describe("analyzeEcgWave", () => {
   it("hr_mismatch umbral ~12 bpm", () => {
     const r = analyzeEcgWave(syntheticAtBpm(72, 20), { oximeterHr: 90 });
     expect(r.flags).toContain("hr_mismatch");
+  });
+
+  it("detecta FC con QRS invertido (lead de dedos)", () => {
+    const inverted = syntheticAtBpm(72, 20).map((v) => 1000 - v);
+    const r = analyzeEcgWave(inverted, { sampleRateHz: 60 });
+    expect(r.flags).not.toContain("poor_signal");
+    expect(r.estimatedHr).not.toBeNull();
+    if (r.estimatedHr != null) {
+      expect(r.estimatedHr).toBeGreaterThan(55);
+      expect(r.estimatedHr).toBeLessThan(95);
+    }
   });
 });
 

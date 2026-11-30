@@ -1649,6 +1649,7 @@ export function PatientKioskWizard() {
         screen.flags.includes("poor_signal")
       ) {
         const msg =
+          screen.summaryEs ||
           "Señal insuficiente — repita con dedos firmes en las placas ~30 s.";
         setEcgStatusMsg(msg);
         setError(msg);
