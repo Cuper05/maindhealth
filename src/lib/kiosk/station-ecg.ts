@@ -40,7 +40,7 @@ export async function readStationEcg(
 ): Promise<StationEcgSample> {
   onProgress?.({
     message:
-      "Encienda el MD100C_P y ponga los dedos. Los 30 s empiezan cuando la señal esté estable.",
+      "Encienda el MD100C_P y ponga los dedos. Captura ~30 s en curso.",
     wave: [],
   });
 

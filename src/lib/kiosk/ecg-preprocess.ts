@@ -1,12 +1,8 @@
 /**
  * Preprocesamiento clínico de ECG (MD100C_P / ChoiceMMed).
- * Modo monitor “filter/muscle” sobre señal REAL (sin template P–QRS–T):
- *   strip ~34 → mediana → anti-Nyquist → HP ~0.5 Hz → LP cascada ~8 Hz
- *   → Savitzky–Golay 5 → MA ~0.1 s.
- * IIR biquad vía bilineal (transformada Z). Notch 60 Hz si fs lo permite.
- *
- * A ~60 Hz (Nyquist 30) un LP alto casi no suaviza el dentado; ~8 Hz
- * imita el filtro muscle de monitores de pie de cama.
+ * Señal REAL (sin template): strip ~34 → mediana → anti-Nyquist →
+ * HP ~0.5 Hz → LP ~18 Hz → MA corta. IIR biquad (Z / bilineal).
+ * Suavizado moderado: se ve limpia sin aplastar el trazo.
  */
 
 export type EcgPreprocessOptions = {
@@ -17,8 +13,8 @@ export type EcgPreprocessOptions = {
 
 const DEFAULT_FS = 60;
 const HP_HZ = 0.5;
-/** Modo muscle/filter: LP cerrado (~8 Hz). */
-const LP_MUSCLE_HZ = 8;
+/** Monitor suave (no muscle agresivo): conserva más detalle del QRS. */
+const LP_MONITOR_HZ = 18;
 const NOTCH_HZ = 60;
 /** Q Butterworth ≈ 1/√2. */
 const BUTTER_Q = 1 / Math.SQRT2;
@@ -135,29 +131,6 @@ export function movingAverage(samples: number[], window: number): number[] {
   return out;
 }
 
-/**
- * Savitzky–Golay cuadrático, ventana 5.
- * Suaviza HF residual preservando picos mejor que una MA pura.
- */
-export function savitzkyGolay5(samples: number[]): number[] {
-  if (samples.length < 5) return movingAverage(samples, 3);
-  const out = new Array<number>(samples.length);
-  out[0] = samples[0]!;
-  out[1] = samples[1]!;
-  out[samples.length - 2] = samples[samples.length - 2]!;
-  out[samples.length - 1] = samples[samples.length - 1]!;
-  for (let i = 2; i < samples.length - 2; i++) {
-    out[i] =
-      (-3 * samples[i - 2]! +
-        12 * samples[i - 1]! +
-        17 * samples[i]! +
-        12 * samples[i + 1]! -
-        3 * samples[i + 2]!) /
-      35;
-  }
-  return out;
-}
-
 /** Direct Form II Transposed — H(z) = (b0 + b1 z⁻¹ + b2 z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²). */
 function applyBiquad(samples: number[], c: BiquadCoeffs): number[] {
   let z1 = 0;
@@ -235,8 +208,7 @@ function notchFilter(fs: number, f0: number, q = NOTCH_Q): BiquadCoeffs {
 }
 
 /**
- * Cadena muscle/filter sobre muestras ya numéricas (idealmente post-strip).
- * Padding causal + mediana + anti-Nyquist×2 + HP/LP cascada ~8 Hz + SG + MA.
+ * Cadena monitor moderada (post-strip): mediana + anti-Nyquist + HP/LP + MA corta.
  */
 export function filterEcgClinical(
   samples: number[],
@@ -246,10 +218,10 @@ export function filterEcgClinical(
   const fs = Math.max(20, Math.min(500, sampleRateHz));
   const nyquist = fs / 2;
 
-  // 1) Mediana: quita spikes sin inventar morfología.
-  let y = medianFilter(samples, 5);
-  // 2) Anti-diente de sierra a fs/2 (dos pasadas: más agresivo).
-  y = antiNyquistAverage(antiNyquistAverage(y));
+  // 1) Mediana corta: spikes sin aplastar el QRS.
+  let y = medianFilter(samples, 3);
+  // 2) Una pasada anti-Nyquist (diente de sierra).
+  y = antiNyquistAverage(y);
 
   const pad = Math.min(y.length, Math.round(fs * 1.2));
   const x0 = y[0]!;
@@ -263,12 +235,10 @@ export function filterEcgClinical(
     butterworthHighpass(fs, Math.max(0.05, hpCut)),
   );
 
-  // LP cascada (4º orden) modo muscle ~8 Hz.
-  const lpCut = Math.min(LP_MUSCLE_HZ, nyquist * 0.25);
+  // LP simple ~18 Hz (menos agresivo que muscle 8 Hz).
+  const lpCut = Math.min(LP_MONITOR_HZ, nyquist * 0.55);
   if (lpCut > hpCut * 2) {
-    const lp = butterworthLowpass(fs, Math.max(hpCut * 2.5, lpCut));
-    y = applyBiquad(y, lp);
-    y = applyBiquad(y, lp);
+    y = applyBiquad(y, butterworthLowpass(fs, lpCut));
   }
 
   if (NOTCH_HZ < nyquist * 0.92) {
@@ -277,9 +247,8 @@ export function filterEcgClinical(
 
   y = y.slice(pad);
 
-  // Remate monitor: SG-5 + MA ~100 ms (misma señal real).
-  y = savitzkyGolay5(y);
-  const maWin = Math.max(5, Math.round(fs * 0.1));
+  // Remate ligero ~50 ms (sin SG para no “jabonar” el trazo).
+  const maWin = Math.max(3, Math.round(fs * 0.05));
   return movingAverage(y, maWin);
 }
 

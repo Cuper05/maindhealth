@@ -278,17 +278,14 @@ export function EcgWaveform({
       // Suavizado visual ligero encima del IIR (no inventa latidos).
       let frame: number[];
       if (live) {
-        const soft = softenMonitorWave(
-          samples.slice(-cols),
-          paper ? 9 : 5,
-        );
+        const soft = softenMonitorWave(samples.slice(-cols), 5);
         const pad = Math.max(0, cols - soft.length);
         frame = [
           ...Array.from({ length: pad }, () => Number.NaN),
           ...soft,
         ];
       } else {
-        const soft = softenMonitorWave(samples, paper ? 9 : 5);
+        const soft = softenMonitorWave(samples, 5);
         const dens = paper ? cols * 3 : cols * 2;
         frame = downsampleEven(soft, Math.min(soft.length, dens));
       }

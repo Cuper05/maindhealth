@@ -331,23 +331,25 @@ export function assessLiveEcgContact(
     ...options,
     alreadyPreprocessed: options.alreadyPreprocessed ?? true,
   });
+  const hrTip =
+    r.estimatedHr != null ? ` · FC est. ~${r.estimatedHr} lpm` : "";
   if (r.quality === "poor" || pts.length < MIN_SAMPLES_FOR_SCREEN) {
     return {
       quality: "poor",
       peakCount: r.peakCount,
-      message: "Señal débil — presione los dedos con firmeza",
+      message: `Señal débil — presione los dedos con firmeza${hrTip}`,
     };
   }
   if (r.quality === "fair") {
     return {
       quality: "fair",
       peakCount: r.peakCount,
-      message: "Señal aceptable — mantenga la posición",
+      message: `Señal aceptable — mantenga la posición${hrTip}`,
     };
   }
   return {
     quality: "good",
     peakCount: r.peakCount,
-    message: "Señal estable — puede tocar Ya terminó",
+    message: `Capturando — puede tocar Ya terminó${hrTip}`,
   };
 }
