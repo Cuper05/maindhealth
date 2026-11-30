@@ -14,6 +14,7 @@ const FLAG_LABEL: Record<EcgScreenFlag, string> = {
   irregular: "Ritmo irregular",
   possible_af: "Sospecha irregularidad tipo FA",
   hr_mismatch: "FC trazado ≠ oxímetro",
+  low_confidence: "FC con poca confianza",
 };
 
 function qualityTone(q?: string | null) {
@@ -25,6 +26,7 @@ function qualityTone(q?: string | null) {
 
 function flagTone(flag: EcgScreenFlag) {
   if (flag === "poor_signal") return "border-slate-300 bg-white text-slate-800";
+  if (flag === "low_confidence") return "border-slate-300 bg-slate-50 text-slate-800";
   return "border-amber-400 bg-amber-50 text-amber-950";
 }
 

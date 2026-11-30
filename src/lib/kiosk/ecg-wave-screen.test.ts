@@ -144,6 +144,17 @@ describe("analyzeEcgWave", () => {
       expect(r.estimatedHr).toBeLessThan(95);
     }
   });
+
+  it("resumen incluye latidos y duración", () => {
+    const r = analyzeEcgWave(syntheticAtBpm(72, 20));
+    expect(r.summaryEs.toLowerCase()).toMatch(/latidos/);
+    expect(r.peakCount).toBeGreaterThan(10);
+  });
+
+  it("hr_mismatch umbral ~12 bpm", () => {
+    const r = analyzeEcgWave(syntheticAtBpm(72, 20), { oximeterHr: 90 });
+    expect(r.flags).toContain("hr_mismatch");
+  });
 });
 
 describe("ritmo sinusal de display", () => {

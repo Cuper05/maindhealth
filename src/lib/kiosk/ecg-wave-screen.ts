@@ -1,6 +1,9 @@
 /**
- * Cribado automático de onda ECG (MD100C_P / ChoiceMMed ~120 Hz).
+ * Cribado automático de onda ECG (MD100C_P / ChoiceMMed).
  * Ayuda no diagnóstica para el médico — no sustituye interpretación clínica.
+ *
+ * Detección R: Pan–Tompkins ligero (derivada → cuadrado → integración)
+ * sobre señal ya preprocesada. FC = mediana de RR con rechazo de outliers.
  */
 
 import { preprocessEcgWave } from "./ecg-preprocess";
@@ -13,7 +16,8 @@ export type EcgScreenFlag =
   | "tachycardia"
   | "irregular"
   | "possible_af"
-  | "hr_mismatch";
+  | "hr_mismatch"
+  | "low_confidence";
 
 export type EcgWaveScreenResult = {
   quality: EcgWaveQuality;
@@ -45,14 +49,16 @@ export const ECG_SCREEN_THRESHOLDS = {
   bradycardiaBpm: 60,
   tachycardiaBpm: 100,
   /** Coeficiente de variación RR para marcar irregular. */
-  rrCvIrregular: 0.22,
-  rmssdNormIrregular: 0.2,
+  rrCvIrregular: 0.2,
+  rmssdNormIrregular: 0.18,
   /** Umbrales más altos → sospecha tipo FA (solo cribado). */
-  rrCvPossibleAf: 0.28,
-  rmssdNormPossibleAf: 0.24,
+  rrCvPossibleAf: 0.26,
+  rmssdNormPossibleAf: 0.22,
   minPeaksForAfSuspect: 8,
   /** Desacuerdo FC trazado vs oxímetro (flag auxiliar). */
-  hrMismatchBpm: 15,
+  hrMismatchBpm: 12,
+  /** Pocos RR → FC menos fiable. */
+  minRrForConfidentHr: 4,
 } as const;
 
 export type AnalyzeEcgWaveOptions = {
@@ -80,78 +86,159 @@ function median(xs: number[]): number {
   return s.length % 2 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
 }
 
+function percentile(xs: number[], p: number): number {
+  if (xs.length === 0) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const idx = Math.min(
+    s.length - 1,
+    Math.max(0, Math.round((p / 100) * (s.length - 1))),
+  );
+  return s[idx]!;
+}
+
+/** Descarta ~1 s inicial (asentamiento IIR) si el buffer es largo. */
+function trimSettling(samples: number[], sampleRateHz: number): number[] {
+  if (samples.length < sampleRateHz * 3) return samples;
+  const drop = Math.round(sampleRateHz * 0.8);
+  return samples.slice(drop);
+}
+
 /**
- * Picos R aproximados sobre señal ya filtrada (IIR clínico):
- * máximos locales sobre umbral adaptativo, distancia mín. ~0.28 s.
+ * Pan–Tompkins ligero sobre señal filtrada:
+ * derivada → cuadrado → media móvil (~150 ms) → picos con refractario ~0.28 s.
  */
 function findPeaks(filtered: number[], sampleRateHz: number): number[] {
-  // Con buffer corto (tras filtrar ~34) no exigir 1 s completo.
   if (filtered.length < Math.max(40, Math.round(sampleRateHz * 0.6))) return [];
 
-  // Solo picos positivos fuertes (R); evita contar P/T como latido.
-  const positives = filtered.filter((v) => v > 0);
+  const n = filtered.length;
+  const deriv = new Array<number>(n);
+  deriv[0] = 0;
+  for (let i = 1; i < n; i++) {
+    deriv[i] = filtered[i]! - filtered[i - 1]!;
+  }
+  const squared = deriv.map((v) => v * v);
+
+  const integWin = Math.max(3, Math.round(sampleRateHz * 0.15));
+  const half = Math.floor(integWin / 2);
+  const integ = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    let c = 0;
+    for (let j = i - half; j <= i + half; j++) {
+      if (j < 0 || j >= n) continue;
+      s += squared[j]!;
+      c += 1;
+    }
+    integ[i] = s / c;
+  }
+
+  const positives = integ.filter((v) => v > 0);
   if (positives.length < 8) return [];
-  const peakFloor = Math.max(
-    percentile(positives, 88) * 0.55,
-    median(positives) + 1.2 * std(positives),
+  // Umbral alto: evita contar P/T (energía menor que el QRS).
+  const thr = Math.max(
+    percentile(positives, 90) * 0.55,
+    median(positives) * 2.2,
   );
-  const minDist = Math.max(8, Math.round(sampleRateHz * 0.32)); // ~187 lpm máx
+  const minDist = Math.max(10, Math.round(sampleRateHz * 0.32)); // ~187 lpm máx
 
   const candidates: { i: number; v: number }[] = [];
-  for (let i = 2; i < filtered.length - 2; i++) {
-    const v = filtered[i]!;
-    if (v < peakFloor) continue;
+  for (let i = 2; i < n - 2; i++) {
+    const v = integ[i]!;
+    if (v < thr) continue;
     if (
-      v >= filtered[i - 1]! &&
-      v >= filtered[i + 1]! &&
-      v >= filtered[i - 2]! &&
-      v >= filtered[i + 2]!
+      v >= integ[i - 1]! &&
+      v >= integ[i + 1]! &&
+      v >= integ[i - 2]! &&
+      v >= integ[i + 2]!
     ) {
       candidates.push({ i, v });
     }
   }
-
   candidates.sort((a, b) => b.v - a.v);
+
   const chosen: number[] = [];
   for (const c of candidates) {
     if (chosen.every((p) => Math.abs(p - c.i) >= minDist)) {
       chosen.push(c.i);
     }
   }
-  return chosen.sort((a, b) => a - b);
+  chosen.sort((a, b) => a - b);
+
+  // Refina al máximo de la onda original (±50 ms) y exige R positiva fuerte.
+  const halfRefine = Math.max(2, Math.round(sampleRateHz * 0.05));
+  const origPos = filtered.filter((v) => v > 0);
+  const ampFloor =
+    origPos.length >= 8
+      ? Math.max(percentile(origPos, 88) * 0.35, median(origPos) * 1.1)
+      : 0;
+
+  const refined: number[] = [];
+  for (const idx of chosen) {
+    let bestI = idx;
+    let bestV = filtered[idx]!;
+    for (
+      let j = Math.max(0, idx - halfRefine);
+      j <= Math.min(n - 1, idx + halfRefine);
+      j++
+    ) {
+      if (filtered[j]! > bestV) {
+        bestV = filtered[j]!;
+        bestI = j;
+      }
+    }
+    if (bestV < ampFloor) continue;
+    if (refined.every((p) => Math.abs(p - bestI) >= minDist)) {
+      refined.push(bestI);
+    }
+  }
+  return refined.sort((a, b) => a - b);
 }
 
-function percentile(xs: number[], p: number): number {
-  if (xs.length === 0) return 0;
-  const s = [...xs].sort((a, b) => a - b);
-  const idx = Math.min(s.length - 1, Math.max(0, Math.round((p / 100) * (s.length - 1))));
-  return s[idx]!;
+/** RR fisiológicos (s) entre picos. */
+function rrFromPeaks(peaks: number[], sampleRateHz: number): number[] {
+  const raw: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    const rr = (peaks[i]! - peaks[i - 1]!) / sampleRateHz;
+    if (rr > 0.28 && rr < 2.0) raw.push(rr);
+  }
+  return raw;
+}
+
+/** Para FC: descarta outliers lejos de la mediana (±40%). */
+function rrForHeartRate(rr: number[]): number[] {
+  if (rr.length < 2) return rr;
+  const med = median(rr);
+  return rr.filter((x) => Math.abs(x - med) <= med * 0.4);
 }
 
 function assessQuality(
   samples: number[],
   peaks: number[],
   sampleRateHz: number,
+  rrClean: number[],
 ): EcgWaveQuality {
   const durationSec = samples.length / sampleRateHz;
   if (samples.length < MIN_SAMPLES_FOR_SCREEN || durationSec < 1.2) return "poor";
 
   const span = Math.max(...samples) - Math.min(...samples);
   const s = std(samples);
-  if (span < 5 || s < 1.2) return "poor";
+  // Señal AC-coupled: umbrales relativos al span, no a enteros 8-bit.
+  if (span < 4 || s < 0.8) return "poor";
 
-  // Clip: umbral alto (señales 8-bit disparaban falsos "poor").
-  const lo = Math.min(...samples);
-  const hi = Math.max(...samples);
-  const nearClip = samples.filter((v) => v <= lo + 1 || v >= hi - 1).length;
-  if (nearClip / samples.length > 0.55) return "poor";
+  const absVals = samples.map((v) => Math.abs(v));
+  const p99 = percentile(absVals, 99);
+  if (p99 > 0) {
+    const nearClip = absVals.filter((v) => v >= p99 * 0.98).length;
+    if (nearClip / samples.length > 0.12) return "poor";
+  }
 
-  const expectedMinPeaks = Math.max(2, Math.floor(durationSec * 0.45));
+  const expectedMinPeaks = Math.max(2, Math.floor(durationSec * 0.5));
   if (peaks.length < expectedMinPeaks) return "poor";
+  if (rrClean.length < 2) return "poor";
 
   const expectedNominal = durationSec * (72 / 60);
-  if (peaks.length < expectedNominal * 0.25) return "fair";
-  if (s < 4) return "fair";
+  if (peaks.length < expectedNominal * 0.3 || rrClean.length < 3) return "fair";
+  if (s < 2) return "fair";
   return "good";
 }
 
@@ -169,6 +256,8 @@ function flagLabel(flag: EcgScreenFlag): string {
       return "sospecha de irregularidad tipo FA";
     case "hr_mismatch":
       return "FC trazado ≠ pulso oxímetro";
+    case "low_confidence":
+      return "FC con poca confianza (pocos latidos)";
   }
 }
 
@@ -180,13 +269,14 @@ export function analyzeEcgWave(
   const finite = (samplesInput ?? []).filter((n) => Number.isFinite(n));
   const disclaimerEs = ECG_SCREEN_DISCLAIMER;
 
-  // Misma tubería clínica que la vista (salvo si ya vino preprocesada).
-  const samples = options.alreadyPreprocessed
+  const preprocessed = options.alreadyPreprocessed
     ? finite
     : preprocessEcgWave(finite, {
         sampleRateHz,
         alreadyStripped: false,
       });
+
+  const samples = trimSettling(preprocessed, sampleRateHz);
 
   if (samples.length < MIN_SAMPLES_FOR_SCREEN) {
     return {
@@ -200,9 +290,19 @@ export function analyzeEcgWave(
   }
 
   const peaks = findPeaks(samples, sampleRateHz);
-  const quality = assessQuality(samples, peaks, sampleRateHz);
+  const rrAll = rrFromPeaks(peaks, sampleRateHz);
+  const rrHr = rrForHeartRate(rrAll);
+  const quality = assessQuality(samples, peaks, sampleRateHz, rrHr);
 
-  if (quality === "poor") {
+  let estimatedHr: number | null = null;
+  if (rrHr.length >= 2) {
+    const medRr = median(rrHr);
+    if (medRr > 0.28 && medRr < 2.0) {
+      estimatedHr = Math.round(60 / medRr);
+    }
+  }
+
+  if (quality === "poor" && estimatedHr == null) {
     return {
       quality,
       estimatedHr: null,
@@ -213,33 +313,27 @@ export function analyzeEcgWave(
     };
   }
 
-  const rr: number[] = [];
-  for (let i = 1; i < peaks.length; i++) {
-    rr.push((peaks[i]! - peaks[i - 1]!) / sampleRateHz);
-  }
-
-  let estimatedHr: number | null = null;
-  if (rr.length >= 2) {
-    const medRr = median(rr);
-    if (medRr > 0.25 && medRr < 2.2) {
-      estimatedHr = Math.round(60 / medRr);
-    }
-  }
-
   const flags: EcgScreenFlag[] = [];
-
-  // Capa 2–3: umbrales de protocolo (solo si hay RR suficientes).
   const T = ECG_SCREEN_THRESHOLDS;
-  if (rr.length >= 3 && estimatedHr != null) {
+  // Si hay FC pero la calidad era pobre, no bloquear con poor_signal: avisar confianza.
+  if (
+    estimatedHr != null &&
+    (quality === "poor" || rrHr.length < T.minRrForConfidentHr)
+  ) {
+    flags.push("low_confidence");
+  }
+
+  // Irregularidad sobre TODOS los RR (no los “limpios” de FC).
+  if (rrAll.length >= 3 && estimatedHr != null) {
     if (estimatedHr < T.bradycardiaBpm) flags.push("bradycardia");
     if (estimatedHr > T.tachycardiaBpm) flags.push("tachycardia");
 
-    const rrMean = mean(rr);
-    const rrStd = std(rr);
+    const rrMean = mean(rrAll);
+    const rrStd = std(rrAll);
     const cv = rrMean > 0 ? rrStd / rrMean : 0;
     const diffs: number[] = [];
-    for (let i = 1; i < rr.length; i++) {
-      diffs.push((rr[i]! - rr[i - 1]!) ** 2);
+    for (let i = 1; i < rrAll.length; i++) {
+      diffs.push((rrAll[i]! - rrAll[i - 1]!) ** 2);
     }
     const rmssd = diffs.length ? Math.sqrt(mean(diffs)) : 0;
     const rmssdNorm = rrMean > 0 ? rmssd / rrMean : 0;
@@ -248,7 +342,6 @@ export function analyzeEcgWave(
       cv > T.rrCvIrregular || rmssdNorm > T.rmssdNormIrregular;
     if (irregular) {
       flags.push("irregular");
-      // Sospecha FA (cribado): irregularidad alta + varios latidos.
       if (
         cv > T.rrCvPossibleAf &&
         rmssdNorm > T.rmssdNormPossibleAf &&
@@ -271,20 +364,27 @@ export function analyzeEcgWave(
     flags.push("hr_mismatch");
   }
 
+  const durationSec = Math.round(samples.length / sampleRateHz);
   const parts: string[] = [];
   if (estimatedHr != null) {
     parts.push(`Cribado: FC estimada ~${estimatedHr} lpm`);
   } else {
-    parts.push("Cribado: trazado registrado");
+    parts.push("Cribado: sin FC fiable");
   }
+  parts.push(`${peaks.length} latidos · ~${durationSec} s`);
   if (flags.length) {
     parts.push(flags.map(flagLabel).join("; "));
   } else {
-    parts.push(quality === "good" ? "ritmo aparente regular" : "calidad aceptable");
+    parts.push(
+      quality === "good" ? "ritmo aparente regular" : "calidad aceptable",
+    );
   }
 
+  const outQuality: EcgWaveQuality =
+    quality === "poor" && estimatedHr != null ? "fair" : quality;
+
   return {
-    quality,
+    quality: outQuality,
     estimatedHr,
     peakCount: peaks.length,
     flags,
@@ -306,6 +406,7 @@ export function parseEcgFlagsCsv(raw?: string | null): EcgScreenFlag[] {
     "irregular",
     "possible_af",
     "hr_mismatch",
+    "low_confidence",
   ]);
   return raw
     .split(",")
@@ -326,7 +427,6 @@ export function assessLiveEcgContact(
       message: "Esperando señal… mantenga los dedos en las placas",
     };
   }
-  // En kiosko la onda live ya viene de prepareWaveForDisplay (filtrada).
   const r = analyzeEcgWave(pts, {
     ...options,
     alreadyPreprocessed: options.alreadyPreprocessed ?? true,
