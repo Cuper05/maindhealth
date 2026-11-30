@@ -3,6 +3,13 @@
  * Onda ChoiceMMed: 0x01 + 5×[LO,HI,FLAG] → uint16. FC = oxímetro.
  */
 
+import {
+  preprocessEcgWave,
+  stripProtocolConstant,
+} from "./ecg-preprocess";
+
+export { stripProtocolConstant, preprocessEcgWave };
+
 const BRIDGE_URL = "http://127.0.0.1:3928";
 
 export type StationEcgSample = {
@@ -59,7 +66,7 @@ export async function readStationEcg(
             : undefined;
         onProgress?.({
           message: data.message,
-          wave: prepareWaveForDisplay(raw),
+          wave: prepareWaveForDisplay(raw, 3600, rate),
           phase: data.phase,
           sampleRateHz: rate,
         });
@@ -95,7 +102,6 @@ export async function readStationEcg(
         ? data.rhythm.trim()
         : "Trazado ECG registrado (MD100C_P)";
     const raw = Array.isArray(data.wave) ? data.wave.map((n) => Number(n)) : [];
-    const wave = prepareWaveForDisplay(raw);
     const rate =
       typeof data.sampleRateHz === "number" &&
       Number.isFinite(data.sampleRateHz) &&
@@ -103,6 +109,7 @@ export async function readStationEcg(
       data.sampleRateHz < 200
         ? data.sampleRateHz
         : undefined;
+    const wave = prepareWaveForDisplay(raw, 3600, rate);
     onProgress?.({ message: rhythm, wave, sampleRateHz: rate });
     return {
       rhythm,
@@ -132,60 +139,15 @@ export async function readStationEcg(
 }
 
 /**
- * Quita el canal constante ~34 intercalado (MD100C_P).
- * Si no, el trazo se ve triangular en lugar de onda biológica.
+ * Tubería de display/cribado: strip ~34 + IIR clínico (señal real limpia).
+ * maxPoints ~3600 cubre ~1 min @ 60 Hz.
  */
-export function stripProtocolConstant(raw: number[]): number[] {
-  const pts = raw.filter((n) => Number.isFinite(n));
-  if (pts.length < 4) return pts;
-
-  const even = pts.filter((_, i) => i % 2 === 0);
-  const odd = pts.filter((_, i) => i % 2 === 1);
-
-  const mostlyConstant = (xs: number[]): { ok: boolean; val: number } => {
-    if (!xs.length) return { ok: false, val: 0 };
-    const counts = new Map<number, number>();
-    for (const x of xs) counts.set(x, (counts.get(x) ?? 0) + 1);
-    let best = xs[0]!;
-    let n = 0;
-    for (const [v, c] of counts) {
-      if (c > n) {
-        best = v;
-        n = c;
-      }
-    }
-    return { ok: n >= Math.max(2, Math.floor(xs.length * 0.65)), val: best };
-  };
-
-  const e = mostlyConstant(even);
-  const o = mostlyConstant(odd);
-  if (e.ok && !o.ok && e.val >= 20 && e.val <= 45) return odd;
-  if (o.ok && !e.ok && o.val >= 20 && o.val <= 45) return even;
-
-  const counts = new Map<number, number>();
-  for (const x of pts) counts.set(x, (counts.get(x) ?? 0) + 1);
-  let mode = pts[0]!;
-  let modeN = 0;
-  for (const [v, c] of counts) {
-    if (c > modeN) {
-      mode = v;
-      modeN = c;
-    }
-  }
-  if (modeN >= Math.max(3, Math.floor(pts.length * 0.35)) && mode >= 20 && mode <= 45) {
-    const cleaned = pts.filter((p) => p !== mode);
-    if (cleaned.length >= 2) return cleaned;
-  }
-  return pts;
-}
-
-/**
- * Siempre la misma tubería de display: strip ~34 y muestras reales.
- * (Antes, con <40 pts se interpolaba con coseno y al llegar a 40
- * cambiaba de golpe a crudo → “otra gráfica” a los ~4 s.)
- */
-export function prepareWaveForDisplay(raw: number[], maxPoints = 600): number[] {
-  const pts = stripProtocolConstant(raw.filter((n) => Number.isFinite(n)));
+export function prepareWaveForDisplay(
+  raw: number[],
+  maxPoints = 3600,
+  sampleRateHz?: number,
+): number[] {
+  const pts = preprocessEcgWave(raw, { sampleRateHz });
   if (pts.length === 0) return [];
   return pts.length > maxPoints ? pts.slice(-maxPoints) : pts;
 }

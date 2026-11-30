@@ -1,0 +1,69 @@
+import { describe, expect, it } from "vitest";
+import {
+  filterEcgClinical,
+  preprocessEcgWave,
+  stripProtocolConstant,
+  toneRms,
+} from "./ecg-preprocess";
+import { analyzeEcgWave } from "./ecg-wave-screen";
+import { buildSyntheticEcgWave } from "./station-ecg";
+
+describe("stripProtocolConstant", () => {
+  it("quita el 34 intercalado del MD100C_P", () => {
+    const raw = [34, 146, 34, 147, 34, 152, 34, 138, 34, 135];
+    expect(stripProtocolConstant(raw)).toEqual([146, 147, 152, 138, 135]);
+  });
+});
+
+describe("filterEcgClinical", () => {
+  it("atenúa un tono 60 Hz cuando fs >= 130", () => {
+    const fs = 180;
+    const n = fs * 4;
+    const tone: number[] = [];
+    for (let i = 0; i < n; i++) {
+      tone.push(100 * Math.sin((2 * Math.PI * 60 * i) / fs));
+    }
+    const filtered = filterEcgClinical(tone, fs);
+    // Descarta transitorio inicial del IIR.
+    const rawRms = toneRms(tone.slice(fs), fs, 60);
+    const filtRms = toneRms(filtered.slice(fs), fs, 60);
+    expect(filtRms).toBeLessThan(rawRms * 0.35);
+  });
+
+  it("conserva energía ~5–15 Hz (banda QRS/monitor) a 60 Hz", () => {
+    const fs = 60;
+    const n = fs * 5;
+    const wave: number[] = [];
+    for (let i = 0; i < n; i++) {
+      wave.push(80 * Math.sin((2 * Math.PI * 8 * i) / fs));
+    }
+    const filtered = filterEcgClinical(wave, fs);
+    const rawRms = toneRms(wave.slice(fs), fs, 8);
+    const filtRms = toneRms(filtered.slice(fs), fs, 8);
+    expect(filtRms).toBeGreaterThan(rawRms * 0.45);
+  });
+
+  it("preprocessEcgWave strip + filtra y mantiene longitud post-strip", () => {
+    const raw: number[] = [];
+    for (let i = 0; i < 200; i++) {
+      raw.push(34, 500 + 40 * Math.sin(i / 4));
+    }
+    const out = preprocessEcgWave(raw, { sampleRateHz: 60 });
+    expect(out.length).toBe(200);
+    expect(out.every((v) => Number.isFinite(v))).toBe(true);
+  });
+});
+
+describe("cribado con preproceso clínico", () => {
+  it("onda sintética regular ~72 no cae a poor", () => {
+    const wave = buildSyntheticEcgWave(60 * 20, 72);
+    const r = analyzeEcgWave(wave, { sampleRateHz: 60 });
+    expect(["good", "fair"]).toContain(r.quality);
+    expect(r.flags).not.toContain("poor_signal");
+    expect(r.estimatedHr).not.toBeNull();
+    if (r.estimatedHr != null) {
+      expect(r.estimatedHr).toBeGreaterThan(55);
+      expect(r.estimatedHr).toBeLessThan(95);
+    }
+  });
+});

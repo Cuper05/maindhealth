@@ -12,7 +12,7 @@ type EcgWaveformProps = {
   label?: string;
   /**
    * monitor = verde sobre negro (captura técnica).
-   * paper = rojo oscuro sobre blanco (vista paciente / ritmo sinusal).
+   * paper = rojo oscuro sobre blanco (vista paciente / señal filtrada).
    */
   variant?: "monitor" | "paper";
 };

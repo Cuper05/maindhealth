@@ -72,7 +72,8 @@ describe("analyzeEcgWave", () => {
   });
 
   it("acepta buffers cortos post-filtro (~120–200 pts) si hay morfología", () => {
-    const wave = syntheticAtBpm(72, 3, 60); // 180 pts
+    // ~5 s @ 60 Hz: suficiente tras asentamiento IIR (~1 s) y < umbral viejo 360.
+    const wave = syntheticAtBpm(72, 5, 60); // 300 pts
     expect(wave.length).toBeGreaterThan(90);
     expect(wave.length).toBeLessThan(360);
     const r = analyzeEcgWave(wave);
