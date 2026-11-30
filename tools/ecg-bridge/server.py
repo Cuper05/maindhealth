@@ -32,17 +32,17 @@ from bleak import BleakClient
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("ECG_BRIDGE_PORT", "3928"))
 TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip()
-READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "150000"))
+READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "210000"))
 # Segundos de captura UNA VEZ que la señal está estable (no desde la conexión).
-MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "30"))
-# Debe verse estable este tiempo continuo antes de arrancar el reloj de 30 s.
+MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "60"))
+# Debe verse estable este tiempo continuo antes de arrancar el reloj de 60 s.
 STABLE_CONFIRM_SEC = float(os.environ.get("ECG_STABLE_CONFIRM_SEC", "1.5"))
 # Alineado al mínimo de cribado (~90 pts post-strip) para no cerrar con buffers inútiles.
 MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "90"))
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
-# Más buffer: tras filtrar el ~34 quedan ~mitad de puntos para el cribado.
-WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "900"))
-WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "600"))
+# ~60 s @ ~60 Hz (más margen tras strip del ~34).
+WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "4800"))
+WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "3600"))
 
 # Comandos de activación (mismos que ecg.py / script de estación).
 ACTIVATE_COMMANDS = [
@@ -254,7 +254,7 @@ async def measure_once() -> dict[str, Any]:
 
             set_progress(
                 "measure",
-                "Conectado. Coloque los dedos; los 30 s empiezan cuando la señal esté estable.",
+                "Conectado. Coloque los dedos; el minuto empieza cuando la señal esté estable.",
             )
             await _subscribe_all(client)
             await asyncio.sleep(0.8)
@@ -286,7 +286,7 @@ async def measure_once() -> dict[str, Any]:
                 looks_ok = _wave_looks_stable(wave_snap, recent_growth)
 
                 if measure_stable_since is None:
-                    # Aún no arrancó el reloj de 30 s: esperar señal estable continua.
+                    # Aún no arrancó el reloj de 60 s: esperar señal estable continua.
                     if looks_ok:
                         if candidate_stable_since is None:
                             candidate_stable_since = now
@@ -301,7 +301,7 @@ async def measure_once() -> dict[str, Any]:
                             unstable_since = None
                             set_progress(
                                 "measure",
-                                "Señal estable. Capturando 30 s… mantenga los dedos.",
+                                "Señal estable. Capturando 1 minuto… mantenga los dedos.",
                             )
                     else:
                         candidate_stable_since = None
@@ -318,13 +318,13 @@ async def measure_once() -> dict[str, Any]:
                         if unstable_since is None:
                             unstable_since = now
                         elif now - unstable_since >= 2.0:
-                            # Perdió contacto ~2 s: reinicia los 30 s.
+                            # Perdió contacto ~2 s: reinicia el minuto.
                             measure_stable_since = None
                             candidate_stable_since = None
                             unstable_since = None
                             set_progress(
                                 "measure",
-                                "Señal inestable — recoloque dedos; los 30 s se reinician.",
+                                "Señal inestable — recoloque dedos; el minuto se reinicia.",
                             )
                             await asyncio.sleep(0.25)
                             continue
@@ -366,7 +366,7 @@ async def measure_once() -> dict[str, Any]:
             if total < MIN_WAVE_POINTS:
                 raise RuntimeError(
                     "Trazado insuficiente del MD100C_P. "
-                    "Mantenga los dedos firmes en las placas ~30 s y toque Ya terminó."
+                    "Mantenga los dedos firmes en las placas ~1 minuto y toque Ya terminó."
                 )
 
             rhythm = "Trazado ECG registrado (MD100C_P)"
@@ -465,7 +465,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/read":
             simulate = qs.get("simulate", ["0"])[0] == "1" or body.get("simulate") is True
             if simulate:
-                # Ritmo sinusal (P–QRS–T) tipo papel ECG educativo. ~72 lpm @ 60 Hz.
+                # Ritmo sinusal (P–QRS–T) tipo papel “NORMAL SINUS RHYTHM”. ~72 lpm @ 60 Hz.
                 def _lobe(t, center, half_w, amp):
                     d = abs(t - center)
                     if d >= half_w or half_w <= 0:
@@ -477,16 +477,16 @@ class Handler(BaseHTTPRequestHandler):
                 bpm = 72.0
                 spb = max(20, int(round((60.0 / bpm) * sample_rate)))
                 rr = spb / sample_rate
-                t_r = min(0.28, rr * 0.32)
-                t_p, t_q, t_s, t_t = t_r - 0.16, t_r - 0.025, t_r + 0.03, t_r + 0.22
-                for i in range(480):
+                t_r = min(0.3, rr * 0.34)
+                t_p, t_q, t_s, t_t = t_r - 0.18, t_r - 0.022, t_r + 0.028, t_r + 0.24
+                for i in range(3600):
                     t = (i % spb) / sample_rate
-                    y = 512.0 + 2.5 * math.sin(i / 55.0)
-                    y += _lobe(t, t_p, 0.045, 36.0)
-                    y -= _lobe(t, t_q, 0.018, 42.0)
-                    y += _lobe(t, t_r, 0.028, 220.0)
-                    y -= _lobe(t, t_s, 0.024, 62.0)
-                    y += _lobe(t, t_t, 0.09, 64.0)
+                    y = 512.0
+                    y += _lobe(t, t_p, 0.05, 28.0)
+                    y -= _lobe(t, t_q, 0.012, 22.0)
+                    y += _lobe(t, t_r, 0.018, 240.0)
+                    y -= _lobe(t, t_s, 0.022, 95.0)
+                    y += _lobe(t, t_t, 0.1, 58.0)
                     synthetic.append(int(round(y)))
                 self._send(
                     200,

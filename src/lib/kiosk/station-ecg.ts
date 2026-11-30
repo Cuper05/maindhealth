@@ -33,12 +33,12 @@ export async function readStationEcg(
 ): Promise<StationEcgSample> {
   onProgress?.({
     message:
-      "Encienda el MD100C_P y ponga los dedos. Los 30 s empiezan cuando la señal esté estable.",
+      "Encienda el MD100C_P y ponga los dedos. El minuto empieza cuando la señal esté estable.",
     wave: [],
   });
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 160000);
+  const timer = setTimeout(() => ctrl.abort(), 220000);
   const poll = setInterval(() => {
     void (async () => {
       try {
@@ -87,7 +87,7 @@ export async function readStationEcg(
     if (!res.ok || !data.ok) {
       throw new Error(
         data.error ||
-          "Sin lectura del MD100C_P. Mantenga el dedo ~30 s y toque Ya terminó.",
+          "Sin lectura del MD100C_P. Mantenga el dedo ~1 minuto y toque Ya terminó.",
       );
     }
     const rhythm =
@@ -202,6 +202,33 @@ function sineLobe(
   return amp * Math.sin((1 - d / halfWidth) * (Math.PI / 2)) ** 2;
 }
 
+/** Anclas P–QRS–T tipo papel “NORMAL SINUS RHYTHM” (solo visual). */
+function sinusBeatAnchors(tR: number) {
+  return {
+    tP: tR - 0.18,
+    tQ: tR - 0.022,
+    tS: tR + 0.028,
+    tT: tR + 0.24,
+  };
+}
+
+/** Contribución de un latido (morfología educativa P–QRS–T). */
+function sinusBeatDelta(t: number, tR: number, ampScale: number): number {
+  const { tP, tQ, tS, tT } = sinusBeatAnchors(tR);
+  let dy = 0;
+  // P: joroba suave y baja
+  dy += sineLobe(t, tP, 0.05, 28 * ampScale);
+  // Q: muesca mínima
+  dy -= sineLobe(t, tQ, 0.012, 22 * ampScale);
+  // R: pico alto y estrecho
+  dy += sineLobe(t, tR, 0.018, 240 * ampScale);
+  // S: caída aguda bajo la línea
+  dy -= sineLobe(t, tS, 0.022, 95 * ampScale);
+  // T: joroba media, más ancha que P
+  dy += sineLobe(t, tT, 0.1, 58 * ampScale);
+  return dy;
+}
+
 /**
  * Ritmo sinusal normal (P–QRS–T) como en papel ECG educativo.
  * Intervalos orientativos: PR 0.12–0.20 s, QRS ~0.08 s, QT ~0.36–0.40 s.
@@ -219,30 +246,13 @@ export function buildSinusRhythmWave(
   );
   const rr = samplesPerBeat / sampleRate; // segundos por latido
 
-  // Anclas en segundos dentro del ciclo (R cerca de 1/3 del RR).
-  const tR = Math.min(0.28, rr * 0.32);
-  const tP = tR - 0.16; // PR ~0.16 s
-  const tQ = tR - 0.025;
-  const tS = tR + 0.03;
-  const tT = tR + 0.22; // QT ~0.36–0.40
+  // R cerca de 1/3 del RR; baseline plana (sin deriva).
+  const tR = Math.min(0.3, rr * 0.34);
 
   const out: number[] = [];
   for (let i = 0; i < points; i++) {
-    const t = ((i % samplesPerBeat) / sampleRate);
-    let y = 512 + 2.5 * Math.sin(i / 55);
-
-    // P redondeada
-    y += sineLobe(t, tP, 0.045, 36);
-    // Q pequeña
-    y -= sineLobe(t, tQ, 0.018, 42);
-    // R alta (pico sinusal)
-    y += sineLobe(t, tR, 0.028, 220);
-    // S
-    y -= sineLobe(t, tS, 0.024, 62);
-    // T redondeada
-    y += sineLobe(t, tT, 0.09, 64);
-
-    out.push(Math.round(y));
+    const t = (i % samplesPerBeat) / sampleRate;
+    out.push(Math.round(512 + sinusBeatDelta(t, tR, 1)));
   }
   return out;
 }
@@ -317,21 +327,11 @@ function paintBeatAt(
   ampScale: number,
 ) {
   const n = out.length;
-  const tP = tR - 0.16;
-  const tQ = tR - 0.025;
-  const tS = tR + 0.03;
-  const tT = tR + 0.22;
-  const i0 = Math.max(0, Math.floor((tR - 0.28) * sampleRate));
-  const i1 = Math.min(n - 1, Math.ceil((tR + 0.38) * sampleRate));
+  const i0 = Math.max(0, Math.floor((tR - 0.3) * sampleRate));
+  const i1 = Math.min(n - 1, Math.ceil((tR + 0.4) * sampleRate));
   for (let i = i0; i <= i1; i++) {
     const t = i / sampleRate;
-    let dy = 0;
-    dy += sineLobe(t, tP, 0.045, 36 * ampScale);
-    dy -= sineLobe(t, tQ, 0.018, 42 * ampScale);
-    dy += sineLobe(t, tR, 0.028, 220 * ampScale);
-    dy -= sineLobe(t, tS, 0.024, 62 * ampScale);
-    dy += sineLobe(t, tT, 0.09, 64 * ampScale);
-    out[i] = (out[i] ?? 0) + dy;
+    out[i] = (out[i] ?? 0) + sinusBeatDelta(t, tR, ampScale);
   }
 }
 
@@ -352,7 +352,7 @@ export function buildDisplaySinusFromSamples(
   if (pts.length === 0) return [];
 
   const { peaks, baseline } = findRealRPeaks(pts, sampleRate);
-  const refAmp = 220; // amplitud R del template
+  const refAmp = 240; // amplitud R del template
 
   if (peaks.length >= 2) {
     const out = Array.from({ length: pts.length }, () => baseline);

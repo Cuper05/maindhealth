@@ -10,6 +10,11 @@ type EcgWaveformProps = {
   height?: number;
   className?: string;
   label?: string;
+  /**
+   * monitor = verde sobre negro (captura técnica).
+   * paper = rojo oscuro sobre blanco (vista paciente / ritmo sinusal).
+   */
+  variant?: "monitor" | "paper";
 };
 
 /** Suavizado ligero y estable (misma receta siempre). */
@@ -57,7 +62,7 @@ function downsampleEven(pts: number[], target: number): number[] {
 
 /**
  * Monitor ECG continuo:
- * - Mismo modo de dibujo siempre (no cambia de “gráfica” a mitad).
+ * - Misma tubería de dibujo siempre (no cambia de “gráfica” a mitad).
  * - Escala Y según las mediciones visibles (suave, sin saltos bruscos).
  * - Vivo: scroll derecha→izquierda. Fin: onda completa.
  */
@@ -68,11 +73,13 @@ export function EcgWaveform({
   height = 190,
   className = "",
   label = "Onda ECG",
+  variant = "monitor",
 }: EcgWaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
   const scaleRef = useRef({ min: 0, max: 1, ready: false });
   const seenLenRef = useRef(0);
+  const paper = variant === "paper";
 
   useEffect(() => {
     if (samples.length === 0) {
@@ -88,11 +95,17 @@ export function EcgWaveform({
 
     const cols = Math.max(120, liveWindow);
 
-    const drawMonitorBg = (
+    const drawBg = (
       ctx: CanvasRenderingContext2D,
       w: number,
       h: number,
     ) => {
+      if (paper) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, w, h);
+        return;
+      }
+
       const g = ctx.createLinearGradient(0, 0, 0, h);
       g.addColorStop(0, "#071a16");
       g.addColorStop(1, "#020806");
@@ -154,7 +167,6 @@ export function EcgWaveform({
         scaleRef.current = { min, max, ready: true };
         return;
       }
-      // Sigue las mediciones con suavizado (sube más rápido que baja).
       const up = 0.35;
       const down = 0.12;
       const nextMin =
@@ -181,12 +193,17 @@ export function EcgWaveform({
       if (!n) return;
       const xStep = n > 1 ? w / (n - 1) : 0;
 
-      const paint = (width: number, color: string) => {
+      const paint = (
+        width: number,
+        color: string,
+        join: CanvasLineJoin,
+        cap: CanvasLineCap,
+      ) => {
         ctx.beginPath();
         ctx.strokeStyle = color;
         ctx.lineWidth = width;
-        ctx.lineJoin = "round";
-        ctx.lineCap = "round";
+        ctx.lineJoin = join;
+        ctx.lineCap = cap;
         let drawing = false;
         for (let i = 0; i < n; i++) {
           const v = vals[i]!;
@@ -206,16 +223,21 @@ export function EcgWaveform({
         ctx.stroke();
       };
 
-      paint(4.5, "rgba(74, 222, 128, 0.28)");
-      paint(2, "#4ade80");
+      if (paper) {
+        // Trazo tipo ilustración “NORMAL SINUS RHYTHM”: rojo oscuro, QRS nítido.
+        paint(3.2, "#9b1c1c", "miter", "butt");
+      } else {
+        paint(4.5, "rgba(74, 222, 128, 0.28)", "round", "round");
+        paint(2, "#4ade80", "round", "round");
+      }
 
       if (tip) {
         for (let i = n - 1; i >= 0; i--) {
           const v = vals[i]!;
           if (!Number.isFinite(v)) continue;
           ctx.beginPath();
-          ctx.fillStyle = "#bbf7d0";
-          ctx.arc(i * xStep, yAt(v, h, min, max), 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = paper ? "#9b1c1c" : "#bbf7d0";
+          ctx.arc(i * xStep, yAt(v, h, min, max), paper ? 2.5 : 3.5, 0, Math.PI * 2);
           ctx.fill();
           break;
         }
@@ -234,10 +256,10 @@ export function EcgWaveform({
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawMonitorBg(ctx, w, h);
+      drawBg(ctx, w, h);
 
       if (!samples.length) {
-        ctx.fillStyle = "#86efac";
+        ctx.fillStyle = paper ? "#64748b" : "#86efac";
         ctx.font = "600 16px system-ui, sans-serif";
         ctx.textAlign = "center";
         ctx.fillText(
@@ -253,17 +275,21 @@ export function EcgWaveform({
       }
       seenLenRef.current = samples.length;
 
-      // Misma tubería siempre: suavizar → ventana o completa → autoscale → trazo.
+      // Misma tubería: (suavizar opcional) → ventana o completa → autoscale → trazo.
       let frame: number[];
       if (live) {
-        const soft = softenMonitorWave(samples.slice(-cols));
+        const soft = paper
+          ? samples.slice(-cols)
+          : softenMonitorWave(samples.slice(-cols));
         const pad = Math.max(0, cols - soft.length);
         frame = [
           ...Array.from({ length: pad }, () => Number.NaN),
           ...soft,
         ];
+      } else if (paper) {
+        // Más densidad para no aplastar el QRS al ver el minuto completo.
+        frame = downsampleEven(samples, Math.min(samples.length, cols * 4));
       } else {
-        // Completa, pero con densidad parecida al monitor (sin “otra gráfica” densa).
         const soft = softenMonitorWave(samples);
         frame = downsampleEven(soft, Math.min(soft.length, cols * 2));
       }
@@ -277,26 +303,36 @@ export function EcgWaveform({
     const ro = new ResizeObserver(() => draw());
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [samples, height, live, liveWindow]);
+  }, [samples, height, live, liveWindow, paper]);
+
+  const wrapClass = paper
+    ? `flex min-h-0 flex-col overflow-hidden rounded-2xl border-2 border-slate-200 bg-white shadow-sm ${className || "shrink-0"}`
+    : `flex min-h-0 flex-col overflow-hidden rounded-2xl border-2 border-emerald-800/80 bg-[#020806] shadow-sm ${className || "shrink-0"}`;
+  const headerClass = paper
+    ? "flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3 py-1.5"
+    : "flex items-center justify-between gap-2 border-b border-emerald-800/70 bg-emerald-950/60 px-3 py-1.5";
+  const titleClass = paper
+    ? "text-sm font-bold uppercase tracking-wide text-slate-800 xl:text-base"
+    : "text-sm font-bold uppercase tracking-wide text-emerald-100 xl:text-base";
+  const liveClass = paper
+    ? "inline-flex items-center gap-1.5 text-sm font-semibold text-[#9b1c1c]"
+    : "inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-300";
+  const liveDot = paper ? "bg-[#9b1c1c]" : "bg-emerald-400";
+  const doneClass = paper
+    ? "text-sm font-semibold text-slate-500"
+    : "text-sm font-semibold text-emerald-500/90";
 
   return (
-    <div
-      ref={wrapRef}
-      className={`flex min-h-0 flex-col overflow-hidden rounded-2xl border-2 border-emerald-800/80 bg-[#020806] shadow-sm ${className || "shrink-0"}`}
-    >
-      <div className="flex items-center justify-between gap-2 border-b border-emerald-800/70 bg-emerald-950/60 px-3 py-1.5">
-        <p className="text-sm font-bold uppercase tracking-wide text-emerald-100 xl:text-base">
-          {label}
-        </p>
+    <div ref={wrapRef} className={wrapClass}>
+      <div className={headerClass}>
+        <p className={titleClass}>{label}</p>
         {live ? (
-          <span className="inline-flex items-center gap-1.5 text-sm font-semibold text-emerald-300">
-            <span className="h-2 w-2 animate-pulse rounded-full bg-emerald-400" />
+          <span className={liveClass}>
+            <span className={`h-2 w-2 animate-pulse rounded-full ${liveDot}`} />
             Continuo · ←
           </span>
         ) : (
-          <span className="text-sm font-semibold text-emerald-500/90">
-            Onda completa
-          </span>
+          <span className={doneClass}>Onda completa</span>
         )}
       </div>
       <canvas ref={canvasRef} className="block w-full" aria-label={label} />
