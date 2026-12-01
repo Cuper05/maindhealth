@@ -1651,7 +1651,7 @@ export function PatientKioskWizard() {
       ) {
         const msg =
           screen.summaryEs ||
-          "Señal insuficiente — repita con dedos firmes en las placas ~30 s.";
+          "Señal insuficiente — repita con dedos firmes en las placas ~1.5 min.";
         setEcgStatusMsg(msg);
         setError(msg);
         setDeviceStatus("retry");
