@@ -7,7 +7,11 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **El cribado** usa siempre la señal medida, limpia con filtros de monitor (fase cero). Ahí no se inventa nada.
 
-**La gráfica del paciente** es esa misma señal limpia (mejor ventana de 10 s / vivos 4 s). Si hay ≥5 latidos parecidos (SQI ≥ 0.7), puede mostrarse el promedio de esos latidos reales (plantilla AHA). **No se dibuja P–QRS–T sintético** en mediciones reales: si la calidad no alcanza, el kiosko obliga a repetir. No es un ECG diagnóstico de 12 derivaciones.
+**La gráfica del paciente** se genera a partir de la medición (no es el trazo crudo ruidoso del dedo):
+1. **Ensemble** — promedio (mediana) de latidos reales centrados en R si SQI ≥ 0.55 (plantilla representativa AHA).
+2. **Paced ECGSYN** — lóbulos gaussianos P–QRS–T (McSharry/ECGSYN) a la FC del RR mediano medido o del oxímetro, con amplitud del sensor.
+
+El **cribado** sigue mirando la señal limpia; si no es confiable, se obliga a repetir. No es un ECG diagnóstico de 12 derivaciones.
 
 La única onda inventada es «Simular lectura (modo demo)», rotulada «DEMO · onda simulada (no es del paciente)».
 
@@ -74,10 +78,13 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 
 ### 3.4 Pantalla (`buildMeasuredRhythmWave` / `buildLiveMeasuredRhythmWave`)
 
-- **En vivo** (4 s): últimos segundos de la señal limpia (NaN = sin contacto).
-- **Al terminar** (10 s): mejor ventana limpia; si SQI ≥ 0.7 y ≥ 5 latidos → promedio de latidos reales (`ensemble`); si no → tira `measured` del sensor.
-- Sin P–QRS–T sintético en pacientes. El cribado y la gráfica usan la misma señal limpia.
-- `EcgWaveform` dibuja las muestras; si hay más muestras que pixeles conserva mín/máx por columna.
+Algoritmos de generación (estándar en ECG digital / síntesis):
+- **Ensemble averaging** de latidos alineados al R (AHA complex representativo).
+- **ECGSYN / McSharry**: suma de gaussianas P–Q–R–S–T escalada a la amplitud R y espaciada al RR mediano (o FC del oxímetro).
+
+- **En vivo** (4 s) y **final** (10 s): siempre una de esas reconstrucciones (nunca el trazo crudo ruidoso).
+- Ritmo **regular** al RR mediano (no anclar a cada R ruidoso).
+- El cribado (`analyzeEcgWave`) usa la señal limpia; la gráfica es la reconstrucción.
 
 ## 4. Lo que se probó sobre las capturas reales y se descartó
 
