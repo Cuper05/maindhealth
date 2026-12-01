@@ -352,28 +352,11 @@ export function buildMeasuredRhythmWave(
 
   const out = new Array<number>(nOut).fill(0);
   const real = medianRealBeat(seg, peaks, fs);
-
-  // R “buenos” (RR cerca de la mediana) para colocar la plantilla ensemble.
-  const goodPeaks: number[] = [];
-  if (Number.isFinite(medRr) && medRr > 0 && peaks.length >= 3) {
-    for (let i = 0; i < peaks.length; i++) {
-      const prev = i > 0 ? (peaks[i]! - peaks[i - 1]!) / fs : medRr;
-      const next =
-        i + 1 < peaks.length ? (peaks[i + 1]! - peaks[i]!) / fs : medRr;
-      if (
-        Math.abs(prev - medRr) <= medRr * 0.2 ||
-        Math.abs(next - medRr) <= medRr * 0.2
-      ) {
-        goodPeaks.push(peaks[i]!);
-      }
-    }
-  }
+  // Siempre ritmo regular al RR mediano (forma real o ECGSYN): anclar a R
+  // ruidosos vuelve a dibujar una onda irregular fea.
+  const targets = paceIndices(windowSec, rr, fs);
 
   if (real) {
-    const rInOut = (goodPeaks.length >= 3 ? goodPeaks : peaks).filter(
-      (p) => p >= 0 && p < nOut,
-    );
-    const targets = rInOut.length >= 3 ? rInOut : paceIndices(windowSec, rr, fs);
     for (const r of targets) {
       paintBeat(out, r, real.amp, fs, real.beat, real.rInBeat);
     }
@@ -385,7 +368,7 @@ export function buildMeasuredRhythmWave(
     };
   }
 
-  for (const r of paceIndices(windowSec, rr, fs)) {
+  for (const r of targets) {
     paintBeat(out, r, amp, fs);
   }
   return {
