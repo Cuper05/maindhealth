@@ -9,6 +9,7 @@ import { readStationOximeter } from "@/lib/kiosk/station-oximeter";
 import {
   readStationEcg,
   confirmStationEcgDone,
+  cancelStationEcg,
   buildDemoEcgWave,
   selectDisplayEcgStrip,
   selectLiveDisplayEcgStrip,
@@ -1651,6 +1652,7 @@ export function PatientKioskWizard() {
   }, []);
 
   const captureEcg = useCallback(async () => {
+    // Segunda pulsación = «Ya terminó» (cerrar bien la medición actual).
     if (ecgCaptureLock.current) {
       await confirmStationEcgDone();
       return;
@@ -1663,6 +1665,8 @@ export function PatientKioskWizard() {
     setDeviceStatus("reading");
     setEcgStatusMsg("Conectando al MD100C_P. Dedos en las placas…");
     try {
+      // Cancela cualquier /read colgada del bridge y arranca una nueva.
+      await cancelStationEcg();
       const sample = await readStationEcg((progress) => {
         if (progress.sampleRateHz) setEcgSampleRateHz(progress.sampleRateHz);
         if (progress.wave && progress.wave.length > 0) {

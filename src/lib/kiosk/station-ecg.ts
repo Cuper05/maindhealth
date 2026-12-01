@@ -82,6 +82,15 @@ export async function confirmStationEcgDone() {
   }
 }
 
+/** Aborta la medición BLE en curso (si hay) para poder iniciar otra. */
+export async function cancelStationEcg() {
+  try {
+    await fetch(`${BRIDGE_URL}/cancel`, { method: "POST" });
+  } catch {
+    /* bridge caído o sin lectura */
+  }
+}
+
 export async function readStationEcg(
   onProgress?: (progress: StationEcgProgress) => void,
 ): Promise<StationEcgSample> {
@@ -90,6 +99,9 @@ export async function readStationEcg(
       "Encienda el MD100C_P. Dedos firmes sin apretar, brazos relajados ~1.5 min.",
     wave: [],
   });
+
+  // Si quedó una /read colgada, cancelarla y continuar con esta.
+  await cancelStationEcg();
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 240000);
@@ -127,8 +139,12 @@ export async function readStationEcg(
       wavePoints?: number;
       source?: string;
       error?: string;
+      cancelled?: unknown;
       deviceHr?: unknown;
     };
+    if (data.cancelled === true) {
+      throw new Error("Lectura de ECG cancelada.");
+    }
     if (!res.ok || !data.ok) {
       throw new Error(
         data.error ||
