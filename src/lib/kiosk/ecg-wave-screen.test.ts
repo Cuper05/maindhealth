@@ -169,11 +169,11 @@ describe("analyzeEcgWave", () => {
 });
 
 describe("ritmo sinusal de display", () => {
-  it("buildSinusRhythmWave genera latidos periódicos", () => {
+  it("buildSinusRhythmWave (ECGSYN) genera latidos periódicos con QRS alto", () => {
     const w = buildSinusRhythmWave(300, 72, 60);
     expect(w.length).toBe(300);
     const span = Math.max(...w) - Math.min(...w);
-    expect(span).toBeGreaterThan(100);
+    expect(span).toBeGreaterThan(150);
   });
 
   it("buildDisplaySinusFromSamples usa picos reales (longitud + FC ~72)", () => {

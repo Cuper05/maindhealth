@@ -75,7 +75,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista paciente: onda real con filtro clínico (no es un ritmo simulado)."
+          ? " Vista paciente: morfología PQRST educativa (ECGSYN) anclada a los R reales; el cribado usa la señal del sensor."
           : null}
       </p>
     </div>
