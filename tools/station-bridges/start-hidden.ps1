@@ -107,6 +107,8 @@ Start-Bridge -Name "ecg" `
   -EnvVars @{
     ECG_BRIDGE_PORT = "3928"
     ECG_MD100C_ADDRESS = "FB:1E:E4:A4:03:00"
+    ECG_CAPTURE = "1"
+    ECG_CAPTURE_HEX = "1"
   } `
   -Port 3928 `
   -LogName "ecg"

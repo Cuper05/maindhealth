@@ -46,16 +46,14 @@ node server.mjs
 
 Variable opcional: `ECG_MD100C_ADDRESS` (por defecto la MAC fija de arriba).
 
-## Captura para iterar el algoritmo
+## Captura automática (siempre on)
+
+Cada medición guarda JSON en `captures/` (`ecg-final-*.json`, snapshots cada 15 s, y `latest.json`).
 
 ```bat
+node analizar-captura.mjs
+node capturar-sesion.mjs --seconds 100
 capturar-con-hex.bat
 ```
 
-O, con el bridge ya corriendo:
-
-```bat
-node capturar-sesion.mjs --seconds 100
-```
-
-Con `ECG_CAPTURE=1` el bridge guarda JSON en `captures/` (onda + paquetes BLE hex) para depurar decode/fs/morfología.
+`ECG_CAPTURE=0` apaga el guardado. `ECG_CAPTURE_HEX=0` guarda onda sin hex BLE.
