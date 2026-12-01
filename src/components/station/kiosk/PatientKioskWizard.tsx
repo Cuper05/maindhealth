@@ -1694,12 +1694,13 @@ export function PatientKioskWizard() {
 
       const usefulSec =
         wave.filter((v) => Number.isFinite(v)).length / sample.sampleRateHz;
+      // low_confidence solo no basta para rechazar: en electrodo seco es frecuente
+      // aunque haya QRS y FC usable. Pedimos FC + tiempo útil + no demasiado lead-off.
       const unreliable =
         screen.quality === "poor" ||
         screen.flags.includes("poor_signal") ||
-        screen.flags.includes("low_confidence") ||
         screen.estimatedHr == null ||
-        screen.leadOffFraction > 0.25 ||
+        screen.leadOffFraction > 0.4 ||
         usefulSec < 30;
       if (unreliable) {
         const tip =
@@ -3235,7 +3236,7 @@ export function PatientKioskWizard() {
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
           capturingLabel="Ya terminó"
-          captureHelp="Encienda el MD100C_P. Dedos firmes sin apretar; brazos/manos relajados, sin hablar. Si la piel está muy seca, humedezca un poco. Ideal ~1.5 min (mín. ~30 s con contacto; luego Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
+          captureHelp="Encienda el MD100C_P. Contacto suave (sin apretar: si aprieta, el sensor se satura y parece ruido). Manos apoyadas, sin hablar. Si la piel está muy seca, humedezca un poco. Ideal ~1.5 min (mín. ~30 s; luego Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
           capturing={ecgCapturing}
           captureCanConfirm
           hideGuideWhenReading

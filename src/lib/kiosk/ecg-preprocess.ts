@@ -53,7 +53,8 @@ export const ADC12_RAIL_HIGH = 3368;
  * el riel se queda pegado o el aparato deja de transmitir. Por debajo de este
  * tiempo se repara el recorte; de aquí para arriba se dibuja como hueco.
  */
-const LEAD_OFF_MIN_SEC = 0.4;
+/** 0.75 s: apretar un poco pega el riel ~0.3–0.6 s; no es lead-off real. */
+const LEAD_OFF_MIN_SEC = 0.75;
 /** Recuperación del amplificador justo después de un tramo sin contacto. */
 const LEAD_OFF_RECOVERY_SEC = 0.04;
 

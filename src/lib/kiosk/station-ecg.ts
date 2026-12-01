@@ -20,8 +20,8 @@ import {
   selectBestEcgWindow,
 } from "./ecg-wave-screen";
 
-/** Orphanidou: por debajo, la pantalla pasa a filtro cirugía. */
-const DISPLAY_SURGERY_SQI = 0.66;
+/** Por debajo, la pantalla pasa a filtro cirugía (electrodo seco / kiosko). */
+const DISPLAY_SURGERY_SQI = 0.5;
 
 /** ensemble = latidos reales promediados; paced = ECGSYN al RR/FC medidos. */
 export type MeasuredRhythmMode = "ensemble" | "paced";
