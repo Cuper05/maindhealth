@@ -7,24 +7,29 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **El cribado** usa siempre la señal medida, limpia con filtros de monitor (fase cero). Ahí no se inventa nada.
 
-**La gráfica del paciente** se arma a partir de esa medición: cuando hay bastantes latidos parecidos, el promedio de esos latidos reales (plantilla representativa, práctica habitual en electrocardiógrafos digitales / AHA). Si el trazo está ruidoso, se dibuja un P–QRS–T a ritmo regular con la FC del RR mediano medido (o del oxímetro). No se ancla a cada R ruidoso: eso dibuja una onda irregular fea. No es un ECG diagnóstico de 12 derivaciones; el aviso en pantalla lo dice.
+**La gráfica del paciente** es esa misma señal limpia (mejor ventana de 10 s / vivos 4 s). Si hay ≥5 latidos parecidos (SQI ≥ 0.7), puede mostrarse el promedio de esos latidos reales (plantilla AHA). **No se dibuja P–QRS–T sintético** en mediciones reales: si la calidad no alcanza, el kiosko obliga a repetir. No es un ECG diagnóstico de 12 derivaciones.
 
-La única onda totalmente inventada es el enlace «Simular lectura (modo demo)», rotulada «DEMO · onda simulada (no es del paciente)».
+La única onda inventada es «Simular lectura (modo demo)», rotulada «DEMO · onda simulada (no es del paciente)».
+
+**Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles. Coaching del fabricante: firme sin apretar, brazos relajados, piel seca → humedecer, Lead-off → repetir.
 
 ## 1. Qué entrega el aparato (protocolo BLE verificado)
 
-Verificado reproduciendo las 10 capturas del 2026-12-01 guardadas en `tools/ecg-bridge/captures/`: todas las tramas pasan el checksum (0 errores, 0 tramas huérfanas).
+Verificado con capturas 2026-12-01 en `tools/ecg-bridge/captures/` (checksums OK).
 
-- Cada trama de onda viaja en dos notificaciones de 20 bytes, ~11.4 tramas por segundo:
-  - **H**: `55 AA 22 22 00` + 15 bytes de muestras.
-  - **D**: 18 bytes de muestras + 1 byte de estado + 1 byte de checksum.
-- Checksum = suma de los bytes de la trama (del índice 2 al penúltimo) módulo 256.
-- Las muestras van **empaquetadas a 12 bits, dos por cada 3 bytes**:
-  `A = (b0 << 4) | (b1 >> 4)`, `B = ((b1 & 0x0F) << 8) | b2`.
-- 22 muestras por trama → **250 Hz** (medido: 250.1 Hz; la ficha de la familia MD100 dice 250 Hz y banda 0.5–75 Hz).
-- Rieles del ADC con los dedos fuera de las placas: 728 y 3368.
-- Sin contacto el aparato avisa (`55 AA 24 02 00 01 01 28`) y **deja de transmitir**; al volver avisa (`55 AA 24 02 00 00 01 27`) y reanuda.
-- El byte de estado parece ser la FC que calcula el propio aparato (70 lpm cuando el RR visible es 0.85 s). Se guarda en la captura como referencia; el kiosko no lo usa.
+| Fuente | Sample rate | Banda | Notas |
+|---|---|---|---|
+| Stream BLE medido (nuestras capturas) | **249–252 Hz** | — | 22 muestras/trama × ~11.4 Hz |
+| Manual MD100C / Pro (FCC WWIMD100C) | ADC **500 Hz** | **0.67–40 Hz** | Registro offline 30 s; “DO NOT press firmly” |
+| Ficha India MD100C | **250 Hz** | 0.67–40 Hz | Coincide con BLE |
+
+Conclusión: el **stream BLE es ~250 Hz** (no cambies a 500 Hz). El “500 Hz” del manual es ADC/HR interno. Nuestros filtros 0.67–40 Hz coinciden con la banda del fabricante.
+
+- Trama: **H** `55 AA 22 22 00` + 15 B; **D** 18 B + 1 B estado + checksum.
+- Checksum = `sum(frame[2:-1]) & 0xFF`. Huérfanos / checksum malo → se descartan; el reloj rellena el hueco (no se comprime el eje).
+- Empaque 12 bits: `A = (b0 << 4) | (b1 >> 4)`, `B = ((b1 & 0x0F) << 8) | b2`.
+- Rieles sin contacto: **728 / 3368**. Pausa TX: `55 AA 24 02 00 01…` / reanuda `…00 00…`.
+- Byte de estado (`deviceHr`): solo captura; **no es FC oficial** (en ruido da valores absurdos).
 
 ### El error que había
 
@@ -50,7 +55,7 @@ Conclusión de la literatura: un monitor **no reconstruye** la onda. Digitaliza,
 
 ### 3.1 Bridge (`tools/ecg-bridge/server.py`)
 
-Arma cada trama H+D, valida el checksum (trama mala = se descarta entera), desempaqueta a 12 bits y entrega **cuentas crudas del ADC a 250 Hz** con `waveFormat: "adc12"`. No filtra nada. Si faltan muestras respecto al reloj (pausa por falta de contacto), rellena ese tiempo con ceros para no encoger el eje de tiempo; el kiosko los trata como «sin contacto».
+Arma cada trama H+D, valida el checksum (mala o huérfana = se descarta), desempaqueta a 12 bits y entrega **cuentas crudas a 250 Hz BLE** (`waveFormat: "adc12"`). No filtra. **Todo** hueco de reloj (≥1 muestra) se rellena con ceros. Éxito exige ≥30 s de muestras no-riel (alineado al registro de 30 s del manual) además del auto-stop a ~90 s.
 
 ### 3.2 Limpieza (`src/lib/kiosk/ecg-preprocess.ts` → `cleanEcgSignal`)
 
@@ -69,10 +74,9 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 
 ### 3.4 Pantalla (`buildMeasuredRhythmWave` / `buildLiveMeasuredRhythmWave`)
 
-- **En vivo** (4 s) y **al terminar** (10 s): la gráfica no es el trazo crudo ruidoso. Se reconstruye con `buildMeasuredRhythmWave` sobre la señal limpia:
-  1. Si SQI ≥ 0.7 y ≥ 5 latidos → promedio (mediana) de latidos reales en cada R bueno.
-  2. Si no → P–QRS–T a ritmo regular con la FC del RR mediano (o oxímetro / 72).
-- El cribado (`analyzeEcgWave`) sigue mirando la señal limpia del sensor, no esta reconstrucción.
+- **En vivo** (4 s): últimos segundos de la señal limpia (NaN = sin contacto).
+- **Al terminar** (10 s): mejor ventana limpia; si SQI ≥ 0.7 y ≥ 5 latidos → promedio de latidos reales (`ensemble`); si no → tira `measured` del sensor.
+- Sin P–QRS–T sintético en pacientes. El cribado y la gráfica usan la misma señal limpia.
 - `EcgWaveform` dibuja las muestras; si hay más muestras que pixeles conserva mín/máx por columna.
 
 ## 4. Lo que se probó sobre las capturas reales y se descartó

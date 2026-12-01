@@ -54,8 +54,8 @@ export const TEMPERATURE_VOICE_STEPS = [
 export const ECG_VOICE_STEPS = [
   "Paso cinco: electrocardiograma.",
   "Encienda el aparato MD100C_P.",
-  "Toque Leer ECG; dedos en las placas, quietos.",
-  "Mantenga los dedos un minuto y medio; luego toque Continuar.",
+  "Toque Leer ECG. Dedos firmes en las placas, sin apretar; brazos relajados.",
+  "Mantenga el contacto un minuto y medio; luego toque Ya terminó.",
 ] as const;
 
 /** Frases humanas por paso — guía hablada del kiosko táctil. */

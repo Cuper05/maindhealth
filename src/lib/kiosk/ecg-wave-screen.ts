@@ -582,7 +582,7 @@ export function analyzeEcgWave(
       peakCount: 0,
       flags: ["poor_signal"],
       summaryEs:
-        "Señal insuficiente — los dedos estuvieron fuera de las placas la mayor parte del tiempo. Repita con dedos firmes ~1.5 min",
+        "Señal insuficiente — los dedos estuvieron fuera de las placas la mayor parte del tiempo. Repita: contacto firme sin apretar, brazos relajados ≥30 s",
       disclaimerEs,
       signalQualityIndex: null,
       leadOffFraction,
@@ -641,7 +641,7 @@ export function analyzeEcgWave(
       estimatedHr: null,
       peakCount: peaks.length,
       flags: ["poor_signal"],
-      summaryEs: `Señal insuficiente — ${why}. Repita con dedos firmes ~1.5 min`,
+      summaryEs: `Señal insuficiente — ${why}. Repita: contacto firme sin apretar, brazos relajados ≥30 s`,
       disclaimerEs,
       signalQualityIndex,
       leadOffFraction,

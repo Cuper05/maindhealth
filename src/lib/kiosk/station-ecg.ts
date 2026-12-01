@@ -1,8 +1,8 @@
 /**
  * Lectura del MD100C_P (BLE) desde 127.0.0.1:3928.
- * El bridge entrega la onda cruda (ADC 12 bits, 250 Hz). Se limpia para el
- * cribado; la gráfica del paciente se arma con los latidos/RR detectados en
- * esa medición (promedio de latidos reales o P–QRS–T anclado a los R medidos).
+ * El bridge entrega la onda cruda (ADC 12 bits, ~250 Hz BLE). Se limpia para
+ * cribado y para la gráfica del paciente (señal medida, no inventada).
+ * Si SQI alto, la tira puede mostrar el promedio de latidos reales (AHA).
  * FC oficial = oxímetro.
  */
 
@@ -34,12 +34,14 @@ export type StationEcgProgress = {
   wave?: number[];
   phase?: string;
   sampleRateHz?: number;
+  leadOff?: boolean;
 };
 
 type BridgeWavePayload = {
   wave?: unknown;
   sampleRateHz?: unknown;
   waveFormat?: unknown;
+  leadOff?: unknown;
 };
 
 /** Onda cruda del bridge → trazo limpio + tasa de muestreo. */
@@ -74,7 +76,7 @@ export async function readStationEcg(
 ): Promise<StationEcgSample> {
   onProgress?.({
     message:
-      "Encienda el MD100C_P y ponga los dedos. Captura ~1.5 min en curso.",
+      "Encienda el MD100C_P. Dedos firmes sin apretar, brazos relajados ~1.5 min.",
     wave: [],
   });
 
@@ -94,6 +96,7 @@ export async function readStationEcg(
           wave,
           phase: data.phase,
           sampleRateHz,
+          leadOff: data.leadOff === true,
         });
       } catch {
         /* ignore */
@@ -117,7 +120,7 @@ export async function readStationEcg(
     if (!res.ok || !data.ok) {
       throw new Error(
         data.error ||
-          "Sin lectura del MD100C_P. Mantenga el dedo ~1.5 min y toque Ya terminó.",
+          "Sin lectura del MD100C_P. Mantenga contacto firme sin apretar ≥30 s y toque Ya terminó.",
       );
     }
     const rhythm =
@@ -138,7 +141,7 @@ export async function readStationEcg(
     const name = err instanceof Error ? err.name : "";
     if (name === "AbortError" || /aborted/i.test(msg)) {
       throw new Error(
-        "El MD100C_P tardó demasiado. Enciéndalo, coloque el dedo y toque Ya terminó.",
+        "El MD100C_P tardó demasiado. Enciéndalo, dedos firmes sin apretar y toque Ya terminó.",
       );
     }
     if (/Failed to fetch|NetworkError/i.test(msg)) {
@@ -161,7 +164,7 @@ export const ECG_STRIP_SECONDS = 10;
 /** Tasa de la onda del botón «Simular lectura (modo demo)». */
 export const DEMO_ECG_SAMPLE_RATE_HZ = MD100C_SAMPLE_RATE_HZ;
 
-/** Lóbulos P–QRS–T (gaussianas, ratios tipo ECGSYN) en segundos relativos al R. */
+/** Lóbulos P–QRS–T solo para DEMO (no se usan en pacientes). */
 const PQRST_LOBES = [
   { t: -0.16, sigma: 0.025, a: 0.18 },
   { t: -0.04, sigma: 0.012, a: -0.2 },
@@ -203,7 +206,6 @@ function paintBeat(
       const i = from + k;
       if (i < 0 || i >= out.length) continue;
       const v = beat[k]!;
-      // Superpone sin borrar un latido vecino más grande en el solape.
       if (!Number.isFinite(out[i]) || Math.abs(v) >= Math.abs(out[i]!)) {
         out[i] = v;
       }
@@ -222,8 +224,7 @@ function paintBeat(
 
 /**
  * Promedio (mediana) de latidos reales centrados en R. Solo si hay bastantes
- * y se parecen entre sí (SQI). Es la plantilla que usan los electrocardiógrafos
- * digitales (AHA: complex representativo), no un modelo inventado.
+ * y se parecen entre sí (SQI ≥ 0.7). Plantilla representativa (AHA).
  */
 function medianRealBeat(
   clean: number[],
@@ -251,7 +252,6 @@ function medianRealBeat(
     if (seg.length !== len || !seg.every(Number.isFinite)) continue;
     const amp = seg[before]!;
     if (!Number.isFinite(amp) || Math.abs(amp) < 25) continue;
-    // Normaliza por el R para promediar forma; luego reescalamos.
     beats.push(seg.map((v) => v / amp));
     amps.push(amp);
   }
@@ -269,32 +269,28 @@ function medianRealBeat(
   };
 }
 
-export type MeasuredRhythmMode = "ensemble" | "anchored" | "paced";
+/** measured = tira limpia del sensor; ensemble = promedio de latidos reales. */
+export type MeasuredRhythmMode = "measured" | "ensemble";
 
 export type MeasuredRhythmWave = {
   samples: number[];
   mode: MeasuredRhythmMode;
-  /** Latidos detectados en el tramo usado. */
   beatCount: number;
-  /** FC usada para dibujar (de RR medidos o del respaldo). */
   displayBpm: number;
 };
 
 export type BuildMeasuredRhythmOptions = {
   sampleRateHz?: number;
-  /** Segundos de tira a dibujar. */
   windowSec?: number;
-  /** Si no hay RR confiables: oxímetro u otro respaldo. */
+  /** Solo para caption si no hay RR; no se inventa onda con esto. */
   fallbackBpm?: number;
 };
 
 /**
- * Onda de pantalla a partir de la medición:
- * 1) si hay ≥5 latidos parecidos (SQI) → promedio de esos latidos reales;
- * 2) si no, P–QRS–T a ritmo regular con la FC del RR mediano o del oxímetro.
- *
- * No se ancla a R individuales ruidosos (eso dibuja una onda irregular fea).
- * El cribado clínico sigue usando la señal limpia, no esta reconstrucción.
+ * Tira de pantalla a partir de la señal limpia:
+ * 1) si SQI ≥ 0.7 y ≥5 latidos → promedio de latidos reales en cada R;
+ * 2) si no → el mejor tramo limpio del sensor (NaN = sin contacto).
+ * Nunca dibuja P–QRS–T sintético en pacientes (solo demo).
  */
 export function buildMeasuredRhythmWave(
   clean: number[],
@@ -305,17 +301,25 @@ export function buildMeasuredRhythmWave(
   const nOut = Math.max(1, Math.round(windowSec * fs));
   const fallbackBpm = clampBpm(options.fallbackBpm ?? 72);
   const empty: MeasuredRhythmWave = {
-    samples: new Array(nOut).fill(0),
-    mode: "paced",
+    samples: new Array(nOut).fill(Number.NaN),
+    mode: "measured",
     beatCount: 0,
     displayBpm: fallbackBpm,
   };
   if (!clean.length) return empty;
 
-  const { start, end } = selectBestEcgWindow(clean, fs, windowSec);
-  const seg = clean.slice(start, end);
-  const peaksAbs = detectQrs(clean, fs).filter((p) => p >= start && p < end);
-  const peaks = peaksAbs.map((p) => p - start);
+  const win = selectBestEcgWindow(clean, fs, windowSec);
+  const seg = clean.slice(win.start, win.end);
+  // Asegura longitud de tira (pad NaN si el trazo es más corto).
+  const measured = new Array<number>(nOut);
+  for (let i = 0; i < nOut; i++) {
+    measured[i] = i < seg.length ? seg[i]! : Number.NaN;
+  }
+
+  const peaksAbs = detectQrs(clean, fs).filter(
+    (p) => p >= win.start && p < win.end,
+  );
+  const peaks = peaksAbs.map((p) => p - win.start);
   const beatCount = peaks.length;
 
   const rrSec: number[] = [];
@@ -323,51 +327,18 @@ export function buildMeasuredRhythmWave(
     rrSec.push((peaksAbs[i]! - peaksAbs[i - 1]!) / fs);
   }
   const medRr = medianOf(rrSec.filter((r) => r > 0.35 && r < 1.6));
-  const displayBpm = Number.isFinite(medRr) && medRr > 0
-    ? clampBpm(Math.round(60 / medRr))
-    : fallbackBpm;
+  const displayBpm =
+    Number.isFinite(medRr) && medRr > 0
+      ? clampBpm(Math.round(60 / medRr))
+      : fallbackBpm;
 
-  const out = new Array<number>(nOut).fill(0);
   const real = medianRealBeat(seg, peaks, fs);
-
-  const amps = peaks
-    .map((p) => (Number.isFinite(seg[p]) ? Math.abs(seg[p]!) : NaN))
-    .filter((a) => Number.isFinite(a) && a > 25);
-  const amp =
-    real?.amp ??
-    (amps.length ? medianOf(amps) : 220);
-
-  // Latidos “buenos”: RR vecinos cerca de la mediana (descarta detecciones
-  // por movimiento que hacen una onda irregular fea).
-  const goodPeaks: number[] = [];
-  if (Number.isFinite(medRr) && medRr > 0 && peaks.length >= 3) {
-    for (let i = 0; i < peaks.length; i++) {
-      const prev = i > 0 ? (peaks[i]! - peaks[i - 1]!) / fs : medRr;
-      const next =
-        i + 1 < peaks.length ? (peaks[i + 1]! - peaks[i]!) / fs : medRr;
-      const okPrev = Math.abs(prev - medRr) <= medRr * 0.2;
-      const okNext = Math.abs(next - medRr) <= medRr * 0.2;
-      if (okPrev || okNext) goodPeaks.push(peaks[i]!);
-    }
-  }
-
-  const pace = (rr: number) => {
-    const rs: number[] = [];
-    for (let t = rr * 0.35; t < windowSec - 0.1; t += rr) {
-      rs.push(Math.round(t * fs));
-    }
-    return rs;
-  };
-
-  // Plantilla real solo si los latidos se parecen (SQI). Si no, ritmo regular
-  // a la FC medida: anclar a R ruidosos dibuja una onda irregular fea.
-  if (real && (goodPeaks.length >= 3 || peaks.length >= 5)) {
-    const rInOut = (goodPeaks.length >= 3 ? goodPeaks : peaks).filter(
-      (p) => p >= 0 && p < nOut,
-    );
+  if (real && peaks.length >= 5) {
+    const out = new Array<number>(nOut).fill(0);
+    const rInOut = peaks.filter((p) => p >= 0 && p < nOut);
     if (rInOut.length >= 3) {
       for (const r of rInOut) {
-        paintBeat(out, r, amp, fs, real.beat, real.rInBeat);
+        paintBeat(out, r, real.amp, fs, real.beat, real.rInBeat);
       }
       return {
         samples: out.map((v) => Math.round(v)),
@@ -378,19 +349,16 @@ export function buildMeasuredRhythmWave(
     }
   }
 
-  const rr = Number.isFinite(medRr) && medRr > 0 ? medRr : 60 / displayBpm;
-  for (const r of pace(rr)) paintBeat(out, r, amp, fs);
   return {
-    samples: out.map((v) => Math.round(v)),
-    mode: "paced",
+    samples: measured,
+    mode: "measured",
     beatCount,
-    displayBpm: clampBpm(Math.round(60 / rr)),
+    displayBpm,
   };
 }
 
 /**
- * Barrido en vivo: misma reconstrucción sobre los últimos segundos de la
- * señal limpia (se actualiza con cada R nuevo).
+ * Barrido en vivo: últimos segundos de la señal limpia (sin sintetizar).
  */
 export function buildLiveMeasuredRhythmWave(
   clean: number[],
@@ -398,13 +366,25 @@ export function buildLiveMeasuredRhythmWave(
 ): MeasuredRhythmWave {
   const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
   const liveSec = options.liveSec ?? ECG_LIVE_SECONDS;
-  const need = Math.round(Math.max(liveSec + 2, 8) * fs);
+  const need = Math.round(liveSec * fs);
   const recent = clean.length > need ? clean.slice(-need) : clean;
-  return buildMeasuredRhythmWave(recent, {
-    ...options,
-    sampleRateHz: fs,
-    windowSec: liveSec,
-  });
+  const fallbackBpm = clampBpm(options.fallbackBpm ?? 72);
+  const peaks = detectQrs(recent, fs);
+  const rrSec: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    rrSec.push((peaks[i]! - peaks[i - 1]!) / fs);
+  }
+  const medRr = medianOf(rrSec.filter((r) => r > 0.35 && r < 1.6));
+  const displayBpm =
+    Number.isFinite(medRr) && medRr > 0
+      ? clampBpm(Math.round(60 / medRr))
+      : fallbackBpm;
+  return {
+    samples: recent,
+    mode: "measured",
+    beatCount: peaks.length,
+    displayBpm,
+  };
 }
 
 /**

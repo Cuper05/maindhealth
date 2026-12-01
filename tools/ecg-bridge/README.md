@@ -10,17 +10,18 @@ Servicio local en `http://127.0.0.1:3928`.
 - Comandos de activación (del script de prueba / `ecg.py`):
   - `01 00`
   - `55 AA 20 00 00 00 20`
-- Entrega la **onda cruda** (`wave`, cuentas del ADC de 12 bits a 250 Hz, `waveFormat: "adc12"`): últimos 20 s en `GET /progress` y la medición completa en `POST /read`.
-- Aquí **no se filtra ni se genera nada**. La limpieza (filtro de monitor 0.67–40 Hz + notch 60 Hz) vive en `src/lib/kiosk/ecg-preprocess.ts`.
-- La frecuencia cardiaca oficial la toma el oxímetro CMS50D+.
+- Entrega la **onda cruda** (`wave`, cuentas ADC 12 bits a **~250 Hz BLE**, `waveFormat: "adc12"`): últimos 20 s en `GET /progress` y la medición completa en `POST /read`.
+- Aquí **no se filtra ni se genera nada**. La limpieza (0.67–40 Hz + notch 60 Hz, banda del manual MD100C) vive en `src/lib/kiosk/ecg-preprocess.ts`.
+- La FC oficial la toma el oxímetro CMS50D+. El byte de estado del aparato (`deviceHr`) es solo diagnóstico.
+- Mínimo de éxito: ≥30 s de muestras con contacto (no-riel), tipificado al registro de 30 s del manual.
 
 ### Decodificación de onda (verificada contra capturas reales)
 
 1. Cada trama son dos notificaciones BLE de 20 B, ~11.4 tramas/s: `55 AA 22 22 00` + 15 B de muestras, luego 18 B de muestras + 1 B de estado + 1 B de checksum.
-2. Checksum = suma de los bytes de la trama (índice 2 al penúltimo) módulo 256. Trama con checksum malo se descarta entera.
-3. Muestras de **12 bits, dos por cada 3 bytes**: `A = (b0 << 4) | (b1 >> 4)`, `B = ((b1 & 0x0F) << 8) | b2` → 22 muestras por trama = **250 Hz**.
-4. Dedos fuera: el ADC se pega a sus rieles (728 / 3368) y el aparato deja de transmitir (`55 AA 24 02 00 01 …`). El tiempo en pausa se rellena con ceros para conservar el eje de tiempo; el kiosko lo dibuja como hueco.
-5. El byte de estado parece ser la FC que calcula el aparato; se guarda en la captura (`deviceHr`) solo como referencia.
+2. Checksum = suma de los bytes de la trama (índice 2 al penúltimo) módulo 256. Checksum malo o mitad huérfana → se descarta (el reloj rellena el hueco).
+3. Muestras de **12 bits, dos por cada 3 bytes**: `A = (b0 << 4) | (b1 >> 4)`, `B = ((b1 & 0x0F) << 8) | b2` → 22 muestras/trama ≈ **250 Hz BLE** (manual cita ADC 500 Hz interno; no confundir).
+4. Dedos fuera: rieles **728 / 3368**; el aparato deja de transmitir (`55 AA 24 02 00 01 …`). **Todo** hueco de reloj se rellena con ceros.
+5. Contacto: firme **sin apretar**, brazos relajados (manual ChoiceMMed).
 
 Detalle, fuentes y pruebas: `docs/ecg-monitor-wave-generation.md`.
 
