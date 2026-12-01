@@ -24,8 +24,8 @@ import {
   DEMO_ECG_SAMPLE_RATE_HZ,
   ECG_STRIP_SECONDS,
   buildDemoEcgWave,
-  liveEcgView,
-  selectEcgStrip,
+  buildLiveMeasuredRhythmWave,
+  buildMeasuredRhythmWave,
 } from "./station-ecg";
 
 const FS = FIXTURE_FS;
@@ -132,11 +132,6 @@ describe("calidad de señal (Orphanidou: plantilla de latido)", () => {
     expect(w.end - w.start).toBe(10 * FS);
     expect(w.start).toBeGreaterThanOrEqual(24 * FS);
     expect(w.end).toBeLessThanOrEqual(46 * FS);
-
-    // La tira del kiosko es ese mismo recorte de la señal medida.
-    const strip = selectEcgStrip(sig, FS);
-    expect(strip).toEqual(sig.slice(w.start, w.end));
-    expect(strip.length).toBe(ECG_STRIP_SECONDS * FS);
   });
 
   it("trazo más corto que la ventana → se devuelve entero", () => {
@@ -327,24 +322,45 @@ describe("assessLiveEcgContact", () => {
   });
 });
 
-describe("vista en vivo", () => {
-  it("lo que se dibuja ya no cambia cuando llegan más datos", () => {
-    const seconds = 30;
-    const raw = toRawAdc(beatsAt(regularRTimes(72, seconds), seconds));
-    const opts = { sampleRateHz: FS, format: "adc12" } as const;
-    const full = cleanEcgSignal(raw, opts);
-    const cut = 20 * FS;
-    const shown = liveEcgView(cleanEcgSignal(raw.slice(0, cut), opts), FS).slice(-4 * FS);
-    const later = full.slice(cut - Math.round(0.5 * FS) - shown.length, cut - Math.round(0.5 * FS));
-    expect(shown.length).toBe(4 * FS);
-    let worst = 0;
-    for (let i = 0; i < shown.length; i++) worst = Math.max(worst, Math.abs(shown[i]! - later[i]!));
-    // R mide ~260 cuentas: la punta ya asentada se mueve menos del 10 %.
-    expect(worst).toBeLessThan(26);
+describe("buildMeasuredRhythmWave (gráfica a partir de la medición)", () => {
+  it("con latidos limpios arma una tira con FC ~72 y picos R claros", () => {
+    const sig = cleanRegular(72, 40);
+    const { samples, mode, displayBpm, beatCount } = buildMeasuredRhythmWave(sig, {
+      sampleRateHz: FS,
+      windowSec: ECG_STRIP_SECONDS,
+      fallbackBpm: 80,
+    });
+    expect(samples.length).toBe(ECG_STRIP_SECONDS * FS);
+    expect(beatCount).toBeGreaterThan(8);
+    expect(Math.abs(displayBpm - 72)).toBeLessThanOrEqual(3);
+    expect(["ensemble", "paced"]).toContain(mode);
+    // Un R alto cerca de cada segundo (ritmo ~72 → RR 0.83 s).
+    const peaks = detectQrs(samples, FS);
+    expect(peaks.length).toBeGreaterThanOrEqual(8);
+    expect(Math.max(...samples.map(Math.abs))).toBeGreaterThan(120);
   });
 
-  it("con menos de medio segundo no dibuja nada", () => {
-    expect(liveEcgView([1, 2, 3], FS)).toEqual([]);
+  it("sin R claros usa el respaldo (oxímetro) y sigue dibujando PQRST", () => {
+    const flat = Array.from({ length: FS * 20 }, () => 0);
+    const { samples, mode, displayBpm } = buildMeasuredRhythmWave(flat, {
+      sampleRateHz: FS,
+      windowSec: 10,
+      fallbackBpm: 66,
+    });
+    expect(mode).toBe("paced");
+    expect(displayBpm).toBe(66);
+    expect(detectQrs(samples, FS).length).toBeGreaterThanOrEqual(8);
+  });
+
+  it("en vivo produce 4 s con latidos al ritmo medido", () => {
+    const live = buildLiveMeasuredRhythmWave(cleanRegular(72, 25), {
+      sampleRateHz: FS,
+      liveSec: 4,
+      fallbackBpm: 72,
+    });
+    expect(live.samples.length).toBe(4 * FS);
+    expect(Math.abs(live.displayBpm - 72)).toBeLessThanOrEqual(4);
+    expect(detectQrs(live.samples, FS).length).toBeGreaterThanOrEqual(3);
   });
 });
 

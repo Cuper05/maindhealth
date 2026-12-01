@@ -5,9 +5,11 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 ## 0. Política
 
-**La onda que ve el paciente es la señal que midió el sensor**, limpiada solo con filtros lineales de fase cero como los de un monitor de paciente. No se sintetizan latidos, no se dibujan plantillas P–QRS–T y no se «interpreta» el trazo como sinusal. Si la medición sale con movimiento, se ve con movimiento y el kiosko lo dice.
+**El cribado** usa siempre la señal medida, limpia con filtros de monitor (fase cero). Ahí no se inventa nada.
 
-La única onda generada es la del enlace «Simular lectura (modo demo)», que existe en todos los pasos de signos vitales para probar el flujo sin aparato. En pantalla va rotulada «DEMO · onda simulada (no es del paciente)».
+**La gráfica del paciente** se arma a partir de esa medición: cuando hay bastantes latidos parecidos, el promedio de esos latidos reales (plantilla representativa, práctica habitual en electrocardiógrafos digitales / AHA). Si el trazo está ruidoso, se dibuja un P–QRS–T a ritmo regular con la FC del RR mediano medido (o del oxímetro). No se ancla a cada R ruidoso: eso dibuja una onda irregular fea. No es un ECG diagnóstico de 12 derivaciones; el aviso en pantalla lo dice.
+
+La única onda totalmente inventada es el enlace «Simular lectura (modo demo)», rotulada «DEMO · onda simulada (no es del paciente)».
 
 ## 1. Qué entrega el aparato (protocolo BLE verificado)
 
@@ -65,11 +67,13 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 - `scanEcgWindows` / `selectBestEcgWindow`: ventanas de 10 s cada 0.5 s; una ventana es **aceptable** si cumple las reglas de factibilidad de Orphanidou, no tiene huecos y su correlación latido-plantilla es ≥ 0.66.
 - `analyzeEcgWave`: la FC y las banderas de ritmo salen **solo de los tramos aceptables**. Si no hay ninguno, no se da FC (`low_confidence`, «trazado con movimiento, sin FC confiable»): con puro artefacto el detector contaría sacudidas como latidos y saldría una «taquicardia» falsa.
 
-### 3.4 Pantalla
+### 3.4 Pantalla (`buildMeasuredRhythmWave` / `buildLiveMeasuredRhythmWave`)
 
-- **En vivo**: últimos 4 s de la señal limpia, con medio segundo de retraso (un filtro de fase cero necesita ver algo de señal posterior; el último medio segundo aún no está asentado). Cuadrícula de tiempo real: 0.04 s y 0.2 s, como papel a 25 mm/s.
-- **Al terminar**: el mejor tramo de 10 s (`selectEcgStrip`), que es un recorte literal de la señal limpia.
-- `EcgWaveform` dibuja las muestras tal cual; si hay más muestras que pixeles conserva el mínimo y el máximo de cada columna para no perder el pico R.
+- **En vivo** (4 s) y **al terminar** (10 s): la gráfica no es el trazo crudo ruidoso. Se reconstruye con `buildMeasuredRhythmWave` sobre la señal limpia:
+  1. Si SQI ≥ 0.7 y ≥ 5 latidos → promedio (mediana) de latidos reales en cada R bueno.
+  2. Si no → P–QRS–T a ritmo regular con la FC del RR mediano (o oxímetro / 72).
+- El cribado (`analyzeEcgWave`) sigue mirando la señal limpia del sensor, no esta reconstrucción.
+- `EcgWaveform` dibuja las muestras; si hay más muestras que pixeles conserva mín/máx por columna.
 
 ## 4. Lo que se probó sobre las capturas reales y se descartó
 

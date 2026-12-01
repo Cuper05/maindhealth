@@ -82,7 +82,7 @@ export function EcgScreenChips({
         {ECG_SCREEN_DISCLAIMER}
         {demo
           ? " MODO DEMO: esta onda es simulada, no viene del paciente."
-          : " La onda es la señal real del sensor con filtro de monitor (0.67–40 Hz y supresor de 60 Hz); no se dibujan latidos simulados."}
+          : " La gráfica muestra el ritmo armado con la FC y los latidos detectados en su medición (promedio de latidos reales cuando coinciden, o P–QRS–T al ritmo medido). El cribado usa la señal limpia del sensor; no es un ECG diagnóstico de 12 derivaciones."}
       </p>
     </div>
   );
