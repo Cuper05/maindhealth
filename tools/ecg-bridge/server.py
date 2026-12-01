@@ -259,7 +259,13 @@ async def measure_once() -> dict[str, Any]:
                 if done:
                     with _lock:
                         _patient_done = False
-                    break
+                    # No cerrar antes del minuto y medio (evita “Ya terminó” prematuro).
+                    if elapsed >= MIN_MEASURE_SEC and n >= MIN_WAVE_POINTS:
+                        break
+                    set_progress(
+                        "measure",
+                        f"Aún capturando… {int(elapsed)}/{int(MIN_MEASURE_SEC)} s. Mantenga los dedos.",
+                    )
 
                 if elapsed >= MIN_MEASURE_SEC and n >= MIN_WAVE_POINTS:
                     set_progress(
