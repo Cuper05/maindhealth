@@ -10,8 +10,8 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildDemoEcgWave,
-  selectClinicalEcgStrip,
-  selectLiveClinicalEcgStrip,
+  selectDisplayEcgStrip,
+  selectLiveDisplayEcgStrip,
   DEMO_ECG_SAMPLE_RATE_HZ,
   ECG_LIVE_SECONDS,
   ECG_STRIP_SECONDS,
@@ -389,15 +389,17 @@ export function PatientKioskWizard() {
     if (Number.isFinite(est) && est > 0) return est;
     return 72;
   }, [vitalsDraft.heartRate, vitalsDraft.ecgEstimatedHr]);
-  /** En vivo: señal limpia reciente (contacto / discrepancias reales). */
+  /** En vivo: filtro cirugía si hay ruido; conserva huecos de contacto. */
   const ecgLiveDisplay = useMemo(() => {
-    if (!ecgCapturing || ecgWave.length === 0) return [] as number[];
-    return selectLiveClinicalEcgStrip(ecgWave, {
+    if (!ecgCapturing || ecgWave.length === 0) {
+      return { samples: [] as number[], filterMode: "surgery" as const };
+    }
+    return selectLiveDisplayEcgStrip(ecgWave, {
       sampleRateHz: ecgSampleRateHz,
       liveSec: ECG_LIVE_SECONDS,
     });
   }, [ecgCapturing, ecgWave, ecgSampleRateHz]);
-  /** Tira final clínica: mejor ventana limpia del sensor (para revisión). */
+  /** Tira final: cirugía auto + complejo mediano AHA (cribado sigue en monitor). */
   const ecgStripDisplay = useMemo(() => {
     if (ecgCapturing || ecgWave.length === 0) {
       return {
@@ -406,13 +408,16 @@ export function PatientKioskWizard() {
         displayBpm: null as number | null,
         sqi: null as number | null,
         acceptable: false,
+        filterMode: "surgery" as const,
+        rhythmMode: "raw" as const,
       };
     }
-    return selectClinicalEcgStrip(ecgWave, {
+    return selectDisplayEcgStrip(ecgWave, {
       sampleRateHz: ecgSampleRateHz,
       windowSec: ECG_STRIP_SECONDS,
+      fallbackBpm: ecgFallbackBpm,
     });
-  }, [ecgCapturing, ecgWave, ecgSampleRateHz]);
+  }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
   const calmSilencedRef = useRef(false);
   const doctorJoinedRef = useRef(false);
   const endingCallRef = useRef(false);
@@ -3233,13 +3238,17 @@ export function PatientKioskWizard() {
           illustrationSlot={
             ecgCapturing ? (
               <EcgWaveform
-                samples={ecgLiveDisplay}
+                samples={ecgLiveDisplay.samples}
                 live
                 liveWindow={Math.round(ecgSampleRateHz * ECG_LIVE_SECONDS)}
                 sampleRateHz={ecgSampleRateHz}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG en vivo · señal limpia del sensor"
+                label={
+                  ecgLiveDisplay.filterMode === "surgery"
+                    ? "ECG en vivo · filtro cirugía (ruido)"
+                    : "ECG en vivo · filtro monitor"
+                }
                 variant="paper"
               />
             ) : undefined
@@ -3264,15 +3273,24 @@ export function PatientKioskWizard() {
                     label={
                       ecgIsDemo
                         ? "DEMO · onda simulada (no es del paciente)"
-                        : "ECG · trazado limpio (revisión / discrepancias)"
+                        : ecgStripDisplay.rhythmMode === "ensemble"
+                          ? "ECG · complejo mediano (AHA)"
+                          : ecgStripDisplay.rhythmMode === "paced"
+                            ? "ECG · ritmo estimado (RR/SpO₂)"
+                            : "ECG · trazado filtrado"
                     }
                     caption={
                       ecgIsDemo
                         ? "Simulación"
                         : [
-                            ecgStripDisplay.acceptable
-                              ? "Ventana SQI aceptable"
-                              : "Mejor ventana disponible",
+                            ecgStripDisplay.filterMode === "surgery"
+                              ? "Filtro cirugía 1–20 Hz"
+                              : "Filtro monitor 0.67–40 Hz",
+                            ecgStripDisplay.rhythmMode === "ensemble"
+                              ? "Mediana de latidos"
+                              : ecgStripDisplay.rhythmMode === "paced"
+                                ? "Plantilla al RR"
+                                : null,
                             ecgStripDisplay.sqi != null
                               ? `SQI ${ecgStripDisplay.sqi.toFixed(2)}`
                               : null,

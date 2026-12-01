@@ -27,6 +27,8 @@ import {
   buildLiveMeasuredRhythmWave,
   buildMeasuredRhythmWave,
   selectClinicalEcgStrip,
+  selectDisplayEcgStrip,
+  selectLiveDisplayEcgStrip,
 } from "./station-ecg";
 
 const FS = FIXTURE_FS;
@@ -349,6 +351,42 @@ describe("assessLiveEcgContact", () => {
     const raw = [...motionArtifact(8, 5), ...quiet].map((v) => Math.round(ADC_MID + v));
     const sig = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
     expect(assessLiveEcgContact(sig, pre).quality).toBe("good");
+  });
+});
+
+describe("selectDisplayEcgStrip (cirugía auto + mediano AHA)", () => {
+  it("señal limpia → filtro monitor + ritmo ensemble/paced", () => {
+    const sig = cleanRegular(72, 40);
+    const strip = selectDisplayEcgStrip(sig, {
+      sampleRateHz: FS,
+      windowSec: ECG_STRIP_SECONDS,
+      fallbackBpm: 72,
+    });
+    expect(strip.samples.length).toBe(ECG_STRIP_SECONDS * FS);
+    expect(strip.filterMode).toBe("monitor");
+    expect(["ensemble", "paced"]).toContain(strip.rhythmMode);
+    expect(strip.acceptable).toBe(true);
+    expect(Math.abs((strip.displayBpm ?? 0) - 72)).toBeLessThanOrEqual(3);
+    expect(detectQrs(strip.samples, FS).length).toBeGreaterThanOrEqual(8);
+  });
+
+  it("movimiento → filtro cirugía en pantalla", () => {
+    const strip = selectDisplayEcgStrip(cleanMotion(40, 7), {
+      sampleRateHz: FS,
+      windowSec: ECG_STRIP_SECONDS,
+      fallbackBpm: 72,
+    });
+    expect(strip.filterMode).toBe("surgery");
+    expect(strip.samples.length).toBe(ECG_STRIP_SECONDS * FS);
+  });
+
+  it("en vivo con buen contacto usa monitor y conserva longitud", () => {
+    const live = selectLiveDisplayEcgStrip(cleanRegular(72, 20), {
+      sampleRateHz: FS,
+      liveSec: 4,
+    });
+    expect(live.samples.length).toBe(4 * FS);
+    expect(live.filterMode).toBe("monitor");
   });
 });
 

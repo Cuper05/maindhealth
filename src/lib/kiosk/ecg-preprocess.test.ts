@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   ADC12_RAIL_LOW,
   ECG_FILTER,
+  ECG_SURGERY_FILTER,
   MD100C_SAMPLE_RATE_HZ,
   bandpassQrs,
   cleanEcgSignal,
+  narrowToSurgeryBand,
   toneRms,
 } from "./ecg-preprocess";
 import {
@@ -72,6 +74,46 @@ describe("cleanEcgSignal · respuesta en frecuencia (filtro de monitor)", () => 
   it("suprime la red eléctrica de 60 Hz y el ruido muscular alto", () => {
     expect(gainAt(60, clean)).toBeLessThan(0.02);
     expect(gainAt(100, clean)).toBeLessThan(0.01);
+  });
+});
+
+describe("cleanEcgSignal · modo cirugía (1–20 Hz)", () => {
+  const surgery = (x: number[]) =>
+    cleanEcgSignal(x, { sampleRateHz: FS, mode: "surgery" });
+
+  it("define la banda Mindray/EDAN Surgery", () => {
+    expect(ECG_SURGERY_FILTER).toMatchObject({
+      highpassHz: 1,
+      lowpassHz: 20,
+      notchHz: 60,
+    });
+  });
+
+  it("atenúa más el ruido muscular alto que el modo monitor", () => {
+    const gMon = gainAt(30, clean);
+    const gSur = gainAt(30, surgery);
+    expect(gSur).toBeLessThan(gMon * 0.5);
+    expect(gSur).toBeLessThan(0.25);
+  });
+
+  it("narrowToSurgeryBand deja pasar ~10 Hz y corta ~30 Hz", () => {
+    const mid = sine(10, 20, 100, 0);
+    const hi = sine(30, 20, 100, 0);
+    const midOut = narrowToSurgeryBand(mid, FS);
+    const hiOut = narrowToSurgeryBand(hi, FS);
+    const g10 = toneRms(midOut.slice(FS * 4, FS * 16), FS, 10) / (100 / Math.SQRT2);
+    const g30 = toneRms(hiOut.slice(FS * 4, FS * 16), FS, 30) / (100 / Math.SQRT2);
+    expect(g10).toBeGreaterThan(0.85);
+    expect(g30).toBeLessThan(0.25);
+  });
+
+  it("narrowToSurgeryBand conserva NaN de sin contacto", () => {
+    const x = Array.from({ length: FS * 2 }, (_, i) =>
+      i > FS && i < FS + 20 ? Number.NaN : Math.sin(i / 10) * 40,
+    );
+    const out = narrowToSurgeryBand(x, FS);
+    expect(Number.isNaN(out[FS + 5]!)).toBe(true);
+    expect(Number.isFinite(out[10]!)).toBe(true);
   });
 });
 
