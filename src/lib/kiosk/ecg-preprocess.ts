@@ -34,8 +34,15 @@ export const QRS_BAND = { lowHz: 5, highHz: 15 } as const;
  */
 export const ADC12_RAIL_LOW = 736;
 export const ADC12_RAIL_HIGH = 3360;
-/** Margen alrededor de la saturación (recuperación del amplificador). */
-const LEAD_OFF_MARGIN_SEC = 0.25;
+/**
+ * El amplificador se pega al riel también con los dedos puestos (un pico
+ * que se recorta dura decenas de ms). Eso no es «sin contacto»: sin contacto
+ * el riel se queda pegado o el aparato deja de transmitir. Por debajo de este
+ * tiempo se repara el recorte; de aquí para arriba se dibuja como hueco.
+ */
+const LEAD_OFF_MIN_SEC = 0.4;
+/** Recuperación del amplificador justo después de un tramo sin contacto. */
+const LEAD_OFF_RECOVERY_SEC = 0.04;
 
 export type EcgWaveFormat = "adc12" | "unknown";
 
@@ -195,22 +202,63 @@ function clampSampleRate(sampleRateHz: number | undefined): number {
   return Math.min(2000, fs);
 }
 
+function isRail(v: number): boolean {
+  return v <= ADC12_RAIL_LOW || v >= ADC12_RAIL_HIGH;
+}
+
 /**
- * Marca las muestras sin contacto (ADC en el riel) más un margen.
- * Devuelve null si no hay ninguna.
+ * Recorre las rachas pegadas al riel. `onRun` recibe [from, to) de cada una.
+ */
+function eachRailRun(
+  raw: number[],
+  onRun: (from: number, to: number) => void,
+): void {
+  const n = raw.length;
+  let i = 0;
+  while (i < n) {
+    if (!isRail(raw[i]!)) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < n && isRail(raw[j]!)) j += 1;
+    onRun(i, j);
+    i = j;
+  }
+}
+
+/**
+ * Huecos de verdad: riel sostenido (dedos fuera, o el aparato dejó de
+ * transmitir y el bridge rellenó con ceros) más un poco de recuperación.
+ * Un recorte breve no cuenta: con los dedos puestos el ADC también toca
+ * el riel y marcarlo borraba la onda entera.
+ * Devuelve null si no hay ninguno.
  */
 function leadOffMask(raw: number[], fs: number): boolean[] | null {
   const n = raw.length;
-  const margin = Math.round(fs * LEAD_OFF_MARGIN_SEC);
+  const minRun = Math.round(fs * LEAD_OFF_MIN_SEC);
+  const recovery = Math.round(fs * LEAD_OFF_RECOVERY_SEC);
   let mask: boolean[] | null = null;
-  for (let i = 0; i < n; i++) {
-    const v = raw[i]!;
-    if (v > ADC12_RAIL_LOW && v < ADC12_RAIL_HIGH) continue;
+  eachRailRun(raw, (from, to) => {
+    if (to - from < minRun) return;
     mask ??= new Array<boolean>(n).fill(false);
-    const from = Math.max(0, i - margin);
-    const to = Math.min(n - 1, i + margin);
-    for (let k = from; k <= to; k++) mask[k] = true;
-  }
+    const end = Math.min(n, to + recovery);
+    for (let k = from; k < end; k++) mask[k] = true;
+  });
+  return mask;
+}
+
+/** Recortes cortos: se reparan (no se dibujan como «sin contacto»). */
+function clipMask(raw: number[], leadOff: boolean[] | null): boolean[] | null {
+  const n = raw.length;
+  let mask: boolean[] | null = null;
+  eachRailRun(raw, (from, to) => {
+    for (let k = from; k < to; k++) {
+      if (leadOff?.[k]) continue;
+      mask ??= new Array<boolean>(n).fill(false);
+      mask[k] = true;
+    }
+  });
   return mask;
 }
 
@@ -261,7 +309,11 @@ export function cleanEcgSignal(
   }
 
   const mask = options.format === "adc12" ? leadOffMask(x, fs) : null;
-  const input = mask ? bridgeMasked(x, mask) : x;
+  const clips =
+    mask || options.format === "adc12" ? clipMask(x, mask) : null;
+  let input = x;
+  if (clips) input = bridgeMasked(input, clips);
+  if (mask) input = bridgeMasked(input, mask);
 
   const nyquist = fs / 2;
   const sections: Biquad[] = [

@@ -144,6 +144,28 @@ describe("cleanEcgSignal · sin contacto", () => {
     expect(Math.max(...near.map(Math.abs))).toBeLessThan(400);
   });
 
+  it("un recorte breve con los dedos puestos no es «sin contacto»", () => {
+    const raw = toRawAdc(beatsAt(regularRTimes(72, seconds), seconds));
+    // 40 ms pegado al riel: el amplificador recorta, los dedos siguen ahí.
+    const at = 9 * FS;
+    for (let i = at; i < at + Math.round(0.04 * FS); i++) raw[i] = ADC12_RAIL_LOW - 8;
+    const out = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
+    expect(out.every(Number.isFinite)).toBe(true);
+    // Y el latido de al lado sigue en su sitio.
+    const r = regularRTimes(72, seconds).find((t) => t > 9.3)!;
+    const c = Math.round(r * FS);
+    expect(out[c]!).toBeGreaterThan(150);
+  });
+
+  it("riel sostenido (dedos fuera) sí se dibuja como hueco", () => {
+    const raw = toRawAdc(beatsAt(regularRTimes(72, seconds), seconds));
+    for (let i = 8 * FS; i < 9 * FS; i++) raw[i] = ADC12_RAIL_LOW - 8;
+    const out = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
+    expect(Number.isNaN(out[8 * FS + 100]!)).toBe(true);
+    expect(Number.isFinite(out[7 * FS]!)).toBe(true);
+    expect(Number.isFinite(out[10 * FS]!)).toBe(true);
+  });
+
   it("sin formato conocido no inventa huecos", () => {
     const out = cleanEcgSignal(raw, { sampleRateHz: FS });
     expect(out.every(Number.isFinite)).toBe(true);

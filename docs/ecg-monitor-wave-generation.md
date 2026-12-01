@@ -52,7 +52,7 @@ Arma cada trama H+D, valida el checksum (trama mala = se descarta entera), desem
 
 ### 3.2 Limpieza (`src/lib/kiosk/ecg-preprocess.ts` → `cleanEcgSignal`)
 
-1. **Sin contacto**: muestras en los rieles del ADC (± 0.25 s de recuperación del amplificador) se marcan y salen como hueco (`NaN`). No se rellenan con nada.
+1. **Sin contacto**: solo un riel sostenido (0.4 s o más: dedos fuera, o ceros de una pausa de transmisión) sale como hueco (`NaN`), más 40 ms de recuperación del amplificador. Un recorte breve —el ADC toca el riel también con los dedos puestos— se repara y no se anuncia como «sin contacto».
 2. **Pasa-altas 0.67 Hz**, Butterworth orden 2, fase cero → quita la deriva de línea base sin deformar el ST (AHA 2007).
 3. **Notch 60 Hz** (Q = 30), fase cero → red eléctrica.
 4. **Pasa-bajas 40 Hz**, Butterworth orden 4, fase cero → ruido muscular (banda de monitor IEC 60601-2-27).
