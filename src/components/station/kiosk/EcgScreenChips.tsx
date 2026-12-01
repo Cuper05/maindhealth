@@ -75,7 +75,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista paciente: morfología PQRST educativa (ECGSYN) anclada a los R reales; el cribado usa la señal del sensor."
+          ? " Vista: señal real del MD100C_P con filtro anti-ruido/contacto; el cribado usa la misma señal (no es diagnóstico)."
           : null}
       </p>
     </div>

@@ -52,7 +52,12 @@ CAPTURE_DIR = os.environ.get(
     "ECG_CAPTURE_DIR",
     os.path.join(os.path.dirname(__file__), "captures"),
 )
-CAPTURE_ENABLED = os.environ.get("ECG_CAPTURE", "").strip() in ("1", "true", "yes")
+# Siempre guarda la onda al terminar (para iterar ruido/morfología).
+# ECG_CAPTURE=0 lo apaga. Hex BLE se guarda salvo ECG_CAPTURE_HEX=0.
+_CAPTURE_ENV = os.environ.get("ECG_CAPTURE", "1").strip().lower()
+CAPTURE_ENABLED = _CAPTURE_ENV not in ("0", "false", "no", "off")
+_CAPTURE_HEX_ENV = os.environ.get("ECG_CAPTURE_HEX", "1").strip().lower()
+CAPTURE_HEX = CAPTURE_ENABLED and _CAPTURE_HEX_ENV not in ("0", "false", "no", "off")
 
 _lock = threading.Lock()
 _progress: dict[str, Any] = {"phase": "idle", "message": "Listo", "device": "md100c_p"}
@@ -193,7 +198,7 @@ def notification_handler(_sender: Any, data: bytearray) -> None:
     _log_hex(raw, note)
 
     with _lock:
-        if CAPTURE_ENABLED and len(_packet_log) < 8000:
+        if CAPTURE_HEX and len(_packet_log) < 8000:
             _packet_log.append(
                 {
                     "t": round(now, 4),
@@ -255,29 +260,57 @@ async def _subscribe_all(client: BleakClient) -> None:
                 print(f"[ecg-bridge]  notify fail {char.uuid}: {err}", flush=True)
 
 
+def _wave_stats(wave: list[int]) -> dict[str, Any]:
+    if not wave:
+        return {"n": 0}
+    mn = min(wave)
+    mx = max(wave)
+    mean = sum(wave) / len(wave)
+    floor = sum(1 for x in wave if x <= 50)
+    diffs = [abs(wave[i] - wave[i - 1]) for i in range(1, len(wave))]
+    mad = (sum(diffs) / len(diffs)) if diffs else 0.0
+    return {
+        "n": len(wave),
+        "min": mn,
+        "max": mx,
+        "mean": round(mean, 1),
+        "span": mx - mn,
+        "floorPct": round(100.0 * floor / len(wave), 1),
+        "madDiff": round(mad, 2),
+    }
+
+
 def _save_capture(
     wave: list[int],
     total: int,
     rate: float | None,
     packets: list[dict[str, Any]],
+    *,
+    kind: str = "final",
 ) -> str | None:
     if not CAPTURE_ENABLED:
         return None
     try:
         os.makedirs(CAPTURE_DIR, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = os.path.join(CAPTURE_DIR, f"ecg-{stamp}.json")
+        path = os.path.join(CAPTURE_DIR, f"ecg-{kind}-{stamp}.json")
         payload = {
             "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "kind": kind,
             "address": TARGET_ADDRESS,
             "wavePoints": total,
             "sampleRateHz": rate,
+            "stats": _wave_stats(wave),
             "wave": wave,
-            "packets": packets,
+            "packets": packets if CAPTURE_HEX else [],
+            "packetCount": len(packets),
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f, ensure_ascii=False)
-        print(f"[ecg-bridge] captura guardada {path}", flush=True)
+        latest = os.path.join(CAPTURE_DIR, "latest.json")
+        with open(latest, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        print(f"[ecg-bridge] captura {kind} -> {path}", flush=True)
         return path
     except Exception as err:  # noqa: BLE001
         print(f"[ecg-bridge] no se pudo guardar captura: {err}", flush=True)
@@ -317,6 +350,7 @@ async def measure_once() -> dict[str, Any]:
             # Reloj de duración de sesión (cierre a 1.5 min).
             started = time.monotonic()
             last_tick = -1
+            last_snap = -1
             while time.monotonic() < deadline:
                 done = False
                 with _lock:
@@ -350,6 +384,23 @@ async def measure_once() -> dict[str, Any]:
                     set_progress(
                         "measure",
                         f"Capturando… {sec}/{int(MIN_MEASURE_SEC)} s. {tip}",
+                    )
+
+                # Snapshot cada 15 s para ver cómo va saliendo la onda.
+                snap_bucket = int(elapsed // 15)
+                if snap_bucket > 0 and snap_bucket != last_snap and n >= 30:
+                    last_snap = snap_bucket
+                    with _lock:
+                        snap_wave = list(_wave_samples)
+                        snap_total = _wave_total
+                        snap_rate = _compute_sample_rate_hz(snap_total)
+                        snap_packets = list(_packet_log[-200:])
+                    _save_capture(
+                        snap_wave,
+                        snap_total,
+                        snap_rate,
+                        snap_packets,
+                        kind=f"snap{snap_bucket * 15}s",
                     )
 
                 await asyncio.sleep(0.25)

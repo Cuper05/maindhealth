@@ -10,7 +10,6 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildSyntheticEcgWave,
-  buildDisplaySinusFromSamples,
 } from "@/lib/kiosk/station-ecg";
 import {
   analyzeEcgWave,
@@ -3187,19 +3186,13 @@ export function PatientKioskWizard() {
           illustrationSlot={
             ecgCapturing ? (
               <EcgWaveform
-                samples={
-                  ecgWave.length > 0
-                    ? buildDisplaySinusFromSamples(ecgWave, {
-                        sampleRateHz: ecgSampleRateRef.current,
-                      })
-                    : ecgWave
-                }
+                samples={ecgWave}
                 live
                 liveWindow={240}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG (PQRST · RR reales)"
-                variant="paper"
+                label="ECG (señal filtrada)"
+                variant="monitor"
               />
             ) : undefined
           }
@@ -3214,15 +3207,13 @@ export function PatientKioskWizard() {
                 />
                 {ecgWave.length > 0 ? (
                   <EcgWaveform
-                    samples={buildDisplaySinusFromSamples(ecgWave, {
-                      sampleRateHz: ecgSampleRateRef.current,
-                    })}
+                    samples={ecgWave}
                     live={false}
                     liveWindow={240}
                     height={220}
                     className="min-h-0 flex-1"
-                    label="ECG (PQRST · RR reales)"
-                    variant="paper"
+                    label="ECG (señal filtrada)"
+                    variant="monitor"
                   />
                 ) : null}
               </div>

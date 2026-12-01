@@ -253,7 +253,66 @@ export function filterEcgClinical(
 }
 
 /**
- * Tubería completa: strip ~34 → filtro muscle/monitor.
+ * MD100C_P: tramos planos bajos (~45) = pérdida de contacto / basura BLE.
+ * Los rellena por interpolación lineal entre vecinos válidos.
+ */
+export function repairContactGaps(samples: number[], floorMax = 50): number[] {
+  const n = samples.length;
+  if (n < 3) return samples.slice();
+  const out = samples.slice();
+  const bad = new Array<boolean>(n).fill(false);
+
+  let i = 0;
+  while (i < n) {
+    const v = out[i]!;
+    if (!(v <= floorMax)) {
+      i += 1;
+      continue;
+    }
+    let j = i + 1;
+    while (j < n && out[j]! <= floorMax) j += 1;
+    const run = j - i;
+    // Un solo punto bajo puede ser S; runs >= 3 son contacto perdido.
+    if (run >= 3 || (run >= 2 && v <= 48)) {
+      for (let k = i; k < j; k++) bad[k] = true;
+    }
+    i = j;
+  }
+
+  // Spikes sample-a-sample típicos del lead de dedos / BLE.
+  for (let k = 1; k < n - 1; k++) {
+    if (bad[k]) continue;
+    const a = out[k - 1]!;
+    const b = out[k]!;
+    const c = out[k + 1]!;
+    const jump = Math.abs(b - a);
+    const back = Math.abs(c - b);
+    const span = Math.abs(c - a);
+    if (jump > 70 && back > 70 && span < jump * 0.55) {
+      bad[k] = true;
+    }
+  }
+
+  for (let k = 0; k < n; k++) {
+    if (!bad[k]) continue;
+    let L = k - 1;
+    while (L >= 0 && bad[L]) L -= 1;
+    let R = k + 1;
+    while (R < n && bad[R]) R += 1;
+    if (L >= 0 && R < n) {
+      const t = (k - L) / (R - L);
+      out[k] = out[L]! * (1 - t) + out[R]! * t;
+    } else if (L >= 0) {
+      out[k] = out[L]!;
+    } else if (R < n) {
+      out[k] = out[R]!;
+    }
+  }
+  return out;
+}
+
+/**
+ * Tubería completa: strip ~34 → reparar gaps → filtro muscle/monitor.
  * Devuelve la misma longitud (post-strip); valores reales filtrados.
  */
 export function preprocessEcgWave(
@@ -267,7 +326,8 @@ export function preprocessEcgWave(
     ? finite
     : stripProtocolConstant(finite);
   if (stripped.length < 8) return stripped;
-  return filterEcgClinical(stripped, fs);
+  const repaired = repairContactGaps(medianFilter(stripped, 5));
+  return filterEcgClinical(repaired, fs);
 }
 
 /** Energía RMS de una banda (aprox. DFT goertzel / tono puro). */

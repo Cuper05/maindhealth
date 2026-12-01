@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   filterEcgClinical,
   preprocessEcgWave,
+  repairContactGaps,
   stripProtocolConstant,
   toneRms,
 } from "./ecg-preprocess";
@@ -12,6 +13,19 @@ describe("stripProtocolConstant", () => {
   it("quita el 34 intercalado del MD100C_P", () => {
     const raw = [34, 146, 34, 147, 34, 152, 34, 138, 34, 135];
     expect(stripProtocolConstant(raw)).toEqual([146, 147, 152, 138, 135]);
+  });
+});
+
+describe("repairContactGaps", () => {
+  it("interpola runs planos bajos típicos (~45)", () => {
+    const raw = [120, 130, 45, 45, 45, 45, 140, 150];
+    const out = repairContactGaps(raw);
+    expect(out[0]).toBe(120);
+    expect(out[7]).toBe(150);
+    // Los 45 ya no quedan planos en el hueco.
+    expect(out.slice(2, 6).every((v) => v > 50)).toBe(true);
+    expect(out[2]!).toBeGreaterThan(120);
+    expect(out[2]!).toBeLessThan(140);
   });
 });
 
