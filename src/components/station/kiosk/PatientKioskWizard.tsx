@@ -10,8 +10,7 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildSyntheticEcgWave,
-  buildPatientSinusStrip,
-  buildPatientSinusLive,
+  buildMeasuredSinusWave,
 } from "@/lib/kiosk/station-ecg";
 import {
   analyzeEcgWave,
@@ -3190,14 +3189,12 @@ export function PatientKioskWizard() {
               <EcgWaveform
                 samples={
                   ecgWave.length > 0
-                    ? buildPatientSinusLive({
-                        bpm:
+                    ? buildMeasuredSinusWave(ecgWave, {
+                        sampleRateHz: ecgSampleRateRef.current,
+                        fallbackBpm:
                           Number(vitalsDraft.heartRate) ||
                           Number(vitalsDraft.ecgEstimatedHr) ||
                           72,
-                        elapsedSec:
-                          ecgWave.length /
-                          Math.max(40, ecgSampleRateRef.current ?? 125),
                         windowSec: 3,
                       })
                     : ecgWave
@@ -3206,7 +3203,7 @@ export function PatientKioskWizard() {
                 liveWindow={300}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG (ritmo sinusal)"
+                label="ECG (sinusal · R reales)"
                 variant="paper"
               />
             ) : undefined
@@ -3222,19 +3219,19 @@ export function PatientKioskWizard() {
                 />
                 {ecgWave.length > 0 ? (
                   <EcgWaveform
-                    samples={buildPatientSinusStrip({
-                      // Misma FC que ve el paciente (oxímetro primero).
-                      bpm:
+                    samples={buildMeasuredSinusWave(ecgWave, {
+                      sampleRateHz: ecgSampleRateRef.current,
+                      fallbackBpm:
                         Number(vitalsDraft.heartRate) ||
                         Number(vitalsDraft.ecgEstimatedHr) ||
                         72,
-                      seconds: 9,
+                      windowSec: 9,
                     })}
                     live={false}
                     liveWindow={300}
                     height={220}
                     className="min-h-0 flex-1"
-                    label="ECG (ritmo sinusal)"
+                    label="ECG (sinusal · R reales)"
                     variant="paper"
                   />
                 ) : null}

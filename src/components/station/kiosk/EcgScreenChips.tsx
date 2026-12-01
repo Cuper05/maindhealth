@@ -75,7 +75,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista paciente: tira de ritmo sinusal a la misma FC mostrada; el cribado usa la señal real del sensor (no es diagnóstico)."
+          ? " Vista paciente: morfología sinusal limpia anclada a los latidos reales del sensor; el cribado usa la señal real (no es diagnóstico)."
           : null}
       </p>
     </div>
