@@ -975,11 +975,11 @@ export function assessLiveEcgContact(
       leadOffFraction,
       continuousUsefulSec,
       message:
-        "No se puede analizar el ECG — sin contacto. Ponga los dedos firmes en las placas, sin apretar",
+        "Sin contacto — ponga los dedos firmes en las placas, sin apretar (mostrando trazo limpio)",
     };
   }
   // Muchos huecos recientes = el ADC se pega al riel (apretar de más o
-  // contacto inestable). Ningún filtro lo convierte en onda.
+  // contacto inestable).
   const recentGap =
     recent.filter((v) => !Number.isFinite(v)).length / recent.length;
   if (recentGap > 0.35) {
@@ -990,10 +990,10 @@ export function assessLiveEcgContact(
       leadOffFraction,
       continuousUsefulSec,
       message:
-        "No se puede analizar el ECG — el sensor se satura. Contacto firme sin apretar; manos apoyadas y relajadas",
+        "El sensor se satura — afloje un poco; manos apoyadas (se limpia la onda en pantalla)",
     };
   }
-  // Ventana reciente casi toda en riel / a pedazos → INOP aunque haya 1–2 s útiles.
+  // Ventana reciente casi toda en riel / a pedazos.
   if (
     leadOffFraction > ECG_MAX_LEAD_OFF_FRAC ||
     continuousUsefulSec < Math.min(ECG_MIN_CONTINUOUS_USEFUL_SEC, LIVE_ASSESS_SEC / 2)
@@ -1005,7 +1005,7 @@ export function assessLiveEcgContact(
       leadOffFraction,
       continuousUsefulSec,
       message:
-        "No se puede analizar el ECG — contacto interrumpido. Mantenga los dedos quietos varios segundos seguidos",
+        "Contacto interrumpido — mantenga los dedos quietos varios segundos seguidos",
     };
   }
 
@@ -1020,16 +1020,16 @@ export function assessLiveEcgContact(
     const detail =
       r.quality === "poor"
         ? r.peakCount < 2
-          ? "demasiado movimiento o mal contacto"
+          ? "mucho ruido de contacto"
           : "pocos latidos claros aún"
-        : "hay ruido de contacto/movimiento";
+        : "hay ruido residual";
     return {
       quality: r.quality,
       peakCount: r.peakCount,
       inop: true,
       leadOffFraction,
       continuousUsefulSec,
-      message: `No se puede analizar el ECG — ${detail}. Quédese quieto, manos apoyadas, sin apretar`,
+      message: `${detail} — quédese quieto; la pantalla muestra la onda limpia`,
     };
   }
 

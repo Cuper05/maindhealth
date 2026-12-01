@@ -9,7 +9,7 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **Límite:** 1 derivación en dedos secos **no diagnostica** (ACC/AHA 2023; VITAL-AF/SAFER: cribado 1L sugiere revisión, no sustituye ECG clínico).
 
-**Cribado** = señal monitor limpia. **Pantalla** = cirugía automática si SQI &lt; 0.66 + complejo mediano AHA (o paced). Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue inventada y rotulada.
+**Cribado** = señal monitor limpia (0.67–40 Hz). **Pantalla** = siempre limpia basura del MD100C_P (`cleanEcgForDisplay`: relleno de blinks + **1–18 Hz** + suavizado) y redibuja con complejo mediano AHA o paced. No se oculta la onda con INOP. Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue inventada y rotulada.
 
 **Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles / tramo continuo &lt; 8 s (`assessEcgCaptureAcceptability`).
 
@@ -74,10 +74,10 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 ### 3.4 Pantalla (paciente) vs cribado
 
 - **Cribado** (`analyzeEcgWave`): siempre sobre señal **monitor** 0.67–40 Hz. No usa cirugía ni plantillas.
-- **INOP en vivo** (`assessLiveEcgContact` → `inop`): si calidad ≠ good, lead-off reciente alto o tramo continuo corto, el kiosko **no dibuja** la onda y muestra «No se puede analizar el ECG» (estilo Philips Cannot Analyze / Mindray noise). Solo con señal buena se pinta el trazo.
-- **En vivo** (`selectLiveDisplayEcgStrip`): con SQI ≥ 0.66 y ventana aceptable → **ensemble / paced** (misma generación limpia que la tira final). Si no, cirugía 1–20 Hz sobre señal real (normalmente oculto por INOP).
-- **Final** (`selectDisplayEcgStrip`): misma regla de filtro + **complejo mediano AHA** (`buildMeasuredRhythmWave` ensemble) o paced al RR/SpO₂ si no hay plantilla estable. Si `assessEcgCaptureAcceptability` falla → rechazo INOP (no se guarda como done).
-- **Checklist de contacto** (manual ChoiceMMed): pasos de voz + tips en el kiosko (no apretar, humedecer si seco, quieto con manos apoyadas).
+- **Aviso en vivo** (`assessLiveEcgContact`): tip ámbar si el contacto es malo; **siempre se dibuja** la onda limpia (el sensor llega sucio; ocultarla no ayuda).
+- **En vivo / final** (`selectLiveDisplayEcgStrip` / `selectDisplayEcgStrip`): `cleanEcgForDisplay` (blinks cortos + 1–18 Hz + media móvil) → **siempre** `buildMeasuredRhythmWave` (ensemble si SQI ≥ 0.38, si no paced al RR/SpO₂).
+- Si `assessEcgCaptureAcceptability` falla → no se guarda como done (cribado), pero la pantalla ya mostró el trazo limpio.
+- **Checklist de contacto** (manual ChoiceMMed): pasos de voz + tips (no apretar, humedecer si seco, quieto).
 - `selectClinicalEcgStrip` / `selectLiveClinicalEcgStrip` siguen disponibles para revisión de la señal medida sin reconstruir.
 - Cruce de fuentes en `analyzeEcgWave` (+ chips): SpO₂, FC ECG, FC aparato si SQI alto.
 

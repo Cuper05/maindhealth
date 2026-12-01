@@ -10,7 +10,7 @@
 import {
   MD100C_SAMPLE_RATE_HZ,
   cleanEcgSignal,
-  narrowToSurgeryBand,
+  cleanEcgForDisplay,
   type EcgFilterMode,
   type EcgWaveFormat,
 } from "./ecg-preprocess";
@@ -20,8 +20,11 @@ import {
   selectBestEcgWindow,
 } from "./ecg-wave-screen";
 
-/** Orphanidou: por debajo, la pantalla pasa a filtro cirugía. */
-const DISPLAY_SURGERY_SQI = 0.66;
+/**
+ * Umbral solo informativo en UI (SQI reportado). La pantalla SIEMPRE usa el
+ * pipeline de display (1–18 Hz + ensemble/paced): el MD100C_P llega sucio.
+ */
+const DISPLAY_REPORT_SQI = 0.5;
 
 /** ensemble = latidos reales promediados; paced = ECGSYN al RR/FC medidos. */
 export type MeasuredRhythmMode = "ensemble" | "paced";
@@ -257,40 +260,26 @@ export function selectLiveClinicalEcgStrip(
   return clean.length > need ? clean.slice(-need) : clean;
 }
 
-function pickDisplayFilterMode(
+function reportDisplaySqi(
   cleanMonitor: number[],
   sampleRateHz: number,
   windowSec: number,
-): { mode: EcgFilterMode; sqi: number | null; acceptable: boolean } {
-  if (!cleanMonitor.length) {
-    return { mode: "surgery", sqi: null, acceptable: false };
-  }
+): { sqi: number | null; acceptable: boolean } {
+  if (!cleanMonitor.length) return { sqi: null, acceptable: false };
   const win = selectBestEcgWindow(cleanMonitor, sampleRateHz, windowSec);
   const sqi = win.sqi;
-  const ok = win.acceptable && sqi != null && sqi >= DISPLAY_SURGERY_SQI;
   return {
-    mode: ok ? "monitor" : "surgery",
     sqi,
-    acceptable: win.acceptable,
+    acceptable: win.acceptable && sqi != null && sqi >= DISPLAY_REPORT_SQI,
   };
-}
-
-function forDisplayFilter(
-  cleanMonitor: number[],
-  mode: EcgFilterMode,
-  sampleRateHz: number,
-): number[] {
-  return mode === "surgery"
-    ? narrowToSurgeryBand(cleanMonitor, sampleRateHz)
-    : cleanMonitor;
 }
 
 export type DisplayEcgStrip = {
   samples: number[];
   /** Banda usada en pantalla (cribado sigue en monitor). */
   filterMode: EcgFilterMode;
-  /** ensemble = mediano AHA; paced = ECGSYN al RR; raw = solo filtro. */
-  rhythmMode: MeasuredRhythmMode | "raw";
+  /** ensemble = mediano AHA; paced = ECGSYN al RR. */
+  rhythmMode: MeasuredRhythmMode;
   sqi: number | null;
   acceptable: boolean;
   displayBpm: number | null;
@@ -298,8 +287,8 @@ export type DisplayEcgStrip = {
 };
 
 /**
- * Tira de PANTALLA: filtro cirugía automático si SQI bajo + complejo mediano
- * AHA (o paced). El cribado / analyzeEcgWave sigue viendo la señal monitor.
+ * Tira de PANTALLA: siempre limpia basura del MD100C_P (1–18 Hz + suavizado)
+ * y redibuja con complejo mediano o paced. El cribado sigue en monitor crudo.
  */
 export function selectDisplayEcgStrip(
   cleanMonitor: number[],
@@ -315,15 +304,15 @@ export function selectDisplayEcgStrip(
     return {
       samples: [],
       filterMode: "surgery",
-      rhythmMode: "raw",
+      rhythmMode: "paced",
       sqi: null,
       acceptable: false,
       displayBpm: null,
       beatCount: 0,
     };
   }
-  const picked = pickDisplayFilterMode(cleanMonitor, fs, windowSec);
-  const filtered = forDisplayFilter(cleanMonitor, picked.mode, fs);
+  const report = reportDisplaySqi(cleanMonitor, fs, windowSec);
+  const filtered = cleanEcgForDisplay(cleanMonitor, fs);
   const built = buildMeasuredRhythmWave(filtered, {
     sampleRateHz: fs,
     windowSec,
@@ -331,19 +320,18 @@ export function selectDisplayEcgStrip(
   });
   return {
     samples: built.samples,
-    filterMode: picked.mode,
+    filterMode: "surgery",
     rhythmMode: built.mode,
-    sqi: picked.sqi,
-    acceptable: picked.acceptable,
+    sqi: report.sqi,
+    acceptable: report.acceptable,
     displayBpm: built.displayBpm,
     beatCount: built.beatCount,
   };
 }
 
 /**
- * En vivo con SQI bueno: mismo pipeline de pantalla (ensemble / paced) sobre
- * los últimos segundos. Si el tramo es ruidoso, estrecha a cirugía sobre la
- * señal real (el kiosko suele ocultar esto con INOP).
+ * En vivo: SIEMPRE onda limpia (display band + ensemble/paced). No se muestra
+ * el scribble crudo del sensor — esa basura es lo que el paciente no debe ver.
  */
 export function selectLiveDisplayEcgStrip(
   cleanMonitor: number[],
@@ -355,7 +343,7 @@ export function selectLiveDisplayEcgStrip(
 ): {
   samples: number[];
   filterMode: EcgFilterMode;
-  rhythmMode: MeasuredRhythmMode | "raw";
+  rhythmMode: MeasuredRhythmMode;
   sqi: number | null;
 } {
   const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
@@ -364,7 +352,7 @@ export function selectLiveDisplayEcgStrip(
     return {
       samples: [],
       filterMode: "surgery",
-      rhythmMode: "raw",
+      rhythmMode: "paced",
       sqi: null,
     };
   }
@@ -378,33 +366,18 @@ export function selectLiveDisplayEcgStrip(
     cleanMonitor.length > need
       ? cleanMonitor.slice(-need)
       : cleanMonitor;
-  const picked = pickDisplayFilterMode(recent, fs, Math.min(10, assessSec));
-  const filtered = forDisplayFilter(recent, picked.mode, fs);
-
-  // SQI aceptable → dibujar complejo mediano / paced (onda limpia y regular).
-  if (picked.acceptable && picked.sqi != null && picked.sqi >= DISPLAY_SURGERY_SQI) {
-    const built = buildMeasuredRhythmWave(filtered, {
-      sampleRateHz: fs,
-      windowSec: liveSec,
-      fallbackBpm: options.fallbackBpm,
-    });
-    return {
-      samples: built.samples,
-      filterMode: picked.mode,
-      rhythmMode: built.mode,
-      sqi: picked.sqi,
-    };
-  }
-
-  const live = selectLiveClinicalEcgStrip(filtered, {
+  const report = reportDisplaySqi(recent, fs, Math.min(10, assessSec));
+  const filtered = cleanEcgForDisplay(recent, fs);
+  const built = buildMeasuredRhythmWave(filtered, {
     sampleRateHz: fs,
-    liveSec,
+    windowSec: liveSec,
+    fallbackBpm: options.fallbackBpm,
   });
   return {
-    samples: live,
-    filterMode: picked.mode,
-    rhythmMode: "raw",
-    sqi: picked.sqi,
+    samples: built.samples,
+    filterMode: "surgery",
+    rhythmMode: built.mode,
+    sqi: report.sqi,
   };
 }
 
@@ -423,8 +396,11 @@ const PQRST_LOBES = [
   { t: 0.2, sigma: 0.05, a: 0.35 },
 ] as const;
 
-/** SQI mínimo para usar promedio de latidos reales en pantalla. */
-const ENSEMBLE_SQI_MIN = 0.55;
+/**
+ * SQI mínimo para ensemble en electrodo seco (contactless/finger-ECG usa
+ * corr ~0.5; Orphanidou 0.66 es demasiado estricto y fuerza paced siempre).
+ */
+const ENSEMBLE_SQI_MIN = 0.38;
 
 function clampBpm(bpm: number): number {
   return Math.min(140, Math.max(40, bpm));

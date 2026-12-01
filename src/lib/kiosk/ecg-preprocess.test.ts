@@ -8,6 +8,9 @@ import {
   bandpassQrs,
   cleanEcgSignal,
   narrowToSurgeryBand,
+  cleanEcgForDisplay,
+  fillShortGapsForDisplay,
+  ECG_DISPLAY_FILTER,
   toneRms,
 } from "./ecg-preprocess";
 import {
@@ -115,6 +118,34 @@ describe("cleanEcgSignal · modo cirugía (1–20 Hz)", () => {
     const out = narrowToSurgeryBand(x, FS);
     expect(Number.isNaN(out[FS + 5]!)).toBe(true);
     expect(Number.isFinite(out[10]!)).toBe(true);
+  });
+});
+
+describe("cleanEcgForDisplay · basura del MD100C_P", () => {
+  it("define banda de pantalla más cerrada que cirugía", () => {
+    expect(ECG_DISPLAY_FILTER).toMatchObject({
+      highpassHz: 1,
+      lowpassHz: 18,
+      notchHz: 60,
+    });
+  });
+
+  it("rellena blinks cortos de NaN", () => {
+    const x = Array.from({ length: FS * 2 }, (_, i) => Math.sin(i / 8) * 50);
+    for (let i = FS; i < FS + 40; i++) x[i] = Number.NaN; // 160 ms
+    const filled = fillShortGapsForDisplay(x, FS, 0.45);
+    expect(filled.slice(FS, FS + 40).every(Number.isFinite)).toBe(true);
+  });
+
+  it("atenúa hiss ~30 Hz más que el monitor", () => {
+    const hi = Array.from({ length: FS * 20 }, (_, i) =>
+      Math.sin((2 * Math.PI * 30 * i) / FS) * 100,
+    );
+    const mon = cleanEcgSignal(hi, { sampleRateHz: FS });
+    const disp = cleanEcgForDisplay(mon, FS);
+    const gMon = toneRms(mon.slice(FS * 4, FS * 16), FS, 30);
+    const gDisp = toneRms(disp.slice(FS * 4, FS * 16), FS, 30);
+    expect(gDisp).toBeLessThan(gMon * 0.6);
   });
 });
 

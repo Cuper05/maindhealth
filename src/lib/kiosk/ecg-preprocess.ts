@@ -36,6 +36,19 @@ export const ECG_SURGERY_FILTER = {
   notchQ: 30,
 } as const;
 
+/**
+ * Banda de PANTALLA para electrodo seco de dedos (MD100C_P).
+ * Estudios de finger-ECG (biometría) usan ~0.5–30 / 1–30 Hz; aquí 1–18 Hz
+ * quita más hiss/EMG que el monitor 0.67–40 sin inventar latidos.
+ * El cribado clínico sigue en modo monitor.
+ */
+export const ECG_DISPLAY_FILTER = {
+  highpassHz: 1,
+  lowpassHz: 18,
+  notchHz: 60,
+  notchQ: 30,
+} as const;
+
 export type EcgFilterMode = "monitor" | "surgery";
 
 /** Banda de detección de QRS de Pan & Tompkins (1985). */
@@ -366,19 +379,115 @@ export function narrowToSurgeryBand(
   samples: number[],
   sampleRateHz?: number,
 ): number[] {
+  return narrowToDisplayBand(samples, sampleRateHz, "surgery");
+}
+
+function narrowToDisplayBand(
+  samples: number[],
+  sampleRateHz: number | undefined,
+  which: "surgery" | "display",
+): number[] {
   const fs = clampSampleRate(sampleRateHz);
   const n = samples.length;
   if (n < 8) return samples.slice();
+  const band = which === "display" ? ECG_DISPLAY_FILTER : ECG_SURGERY_FILTER;
 
   const mask = samples.map((v) => !Number.isFinite(v));
   const input = samples.map((v, i) => (mask[i] ? 0 : v));
   const sections: Biquad[] = [
-    ...zeroPhaseHighpass(fs, ECG_SURGERY_FILTER.highpassHz, 2),
-    ...zeroPhaseLowpass(fs, ECG_SURGERY_FILTER.lowpassHz, 4),
+    ...zeroPhaseHighpass(fs, band.highpassHz, 2),
+    ...zeroPhaseLowpass(fs, band.lowpassHz, 4),
   ];
+  if (band.notchHz < (fs / 2) * 0.9) {
+    sections.push(notchSection(fs, band.notchHz, band.notchQ));
+  }
   const y = zeroPhaseFilter(input, sections, Math.round(fs * 2));
   for (let i = 0; i < n; i++) if (mask[i]) y[i] = Number.NaN;
   return y;
+}
+
+/**
+ * Rellena huecos NaN cortos (riel / blink de contacto) para que el filtro y el
+ * ensemble de PANTALLA no se rompan. Los huecos largos (≥ maxGapSec) se dejan.
+ * Solo para display — el cribado conserva NaN.
+ */
+export function fillShortGapsForDisplay(
+  samples: number[],
+  sampleRateHz?: number,
+  maxGapSec = 0.45,
+): number[] {
+  const fs = clampSampleRate(sampleRateHz);
+  const maxGap = Math.max(1, Math.round(maxGapSec * fs));
+  const out = samples.slice();
+  const n = out.length;
+  let i = 0;
+  while (i < n) {
+    if (Number.isFinite(out[i])) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < n && !Number.isFinite(out[i])) i += 1;
+    const end = i; // exclusive
+    const len = end - start;
+    if (len > maxGap) continue;
+    const left = start > 0 && Number.isFinite(out[start - 1]) ? out[start - 1]! : null;
+    const right = end < n && Number.isFinite(out[end]) ? out[end]! : null;
+    for (let k = start; k < end; k++) {
+      if (left != null && right != null) {
+        const t = (k - start + 1) / (len + 1);
+        out[k] = left * (1 - t) + right * t;
+      } else {
+        out[k] = left ?? right ?? 0;
+      }
+    }
+  }
+  return out;
+}
+
+/** Media móvil corta (fase cero aprox. centrada) para hiss residual de pantalla. */
+export function smoothDisplayTrace(
+  samples: number[],
+  windowSamples = 5,
+): number[] {
+  const n = samples.length;
+  if (n < 3) return samples.slice();
+  const w = Math.max(3, windowSamples | 1); // impar
+  const half = (w - 1) >> 1;
+  const out = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(samples[i])) {
+      out[i] = Number.NaN;
+      continue;
+    }
+    let sum = 0;
+    let count = 0;
+    for (let k = -half; k <= half; k++) {
+      const j = i + k;
+      if (j < 0 || j >= n) continue;
+      const v = samples[j]!;
+      if (!Number.isFinite(v)) continue;
+      sum += v;
+      count += 1;
+    }
+    out[i] = count > 0 ? sum / count : samples[i]!;
+  }
+  return out;
+}
+
+/**
+ * Pipeline de PANTALLA (no cribado): rellena blinks cortos → banda 1–18 Hz
+ * → suavizado ligero. El MD100C_P en dedos secos llega muy sucio; esto es lo
+ * que usan monitores/finger-ECG para dibujar sin inventar FC clínica.
+ */
+export function cleanEcgForDisplay(
+  cleanMonitor: number[],
+  sampleRateHz?: number,
+): number[] {
+  if (!cleanMonitor.length) return [];
+  const filled = fillShortGapsForDisplay(cleanMonitor, sampleRateHz);
+  const band = narrowToDisplayBand(filled, sampleRateHz, "display");
+  return smoothDisplayTrace(band, 5);
 }
 
 /**

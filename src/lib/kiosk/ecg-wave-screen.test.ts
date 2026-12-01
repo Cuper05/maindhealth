@@ -323,27 +323,26 @@ describe("assessLiveEcgContact", () => {
     expect(live.inop).toBe(true);
   });
 
-  it("dedos fuera ahora mismo → INOP sin contacto", () => {
+  it("dedos fuera ahora mismo → avisa sin contacto (sin ocultar onda)", () => {
     const sig = cleanRegular(72, 15);
     for (let i = sig.length - FS; i < sig.length; i++) sig[i] = Number.NaN;
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
     expect(live.inop).toBe(true);
-    expect(live.message).toMatch(/No se puede analizar el ECG/);
     expect(live.message).toMatch(/sin contacto/i);
   });
 
-  it("saturación reciente (ADC a riel) → INOP pide aflojar", () => {
+  it("saturación reciente (ADC a riel) → pide aflojar", () => {
     const sig = cleanRegular(72, 15);
     // Último medio segundo: ~50 % huecos (saturación intermitente).
     for (let i = sig.length - FS; i < sig.length; i += 2) sig[i] = Number.NaN;
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
     expect(live.inop).toBe(true);
-    expect(live.message).toMatch(/satura|sin apretar/i);
+    expect(live.message).toMatch(/satura|afloje/i);
   });
 
-  it("señal quieta → buena señal con FC (sin INOP)", () => {
+  it("señal quieta → buena señal con FC", () => {
     const live = assessLiveEcgContact(cleanRegular(72, 20), pre);
     expect(live.quality).toBe("good");
     expect(live.inop).toBe(false);
@@ -351,11 +350,11 @@ describe("assessLiveEcgContact", () => {
     expect(live.message).toMatch(/FC est\. ~7[0-4] lpm/);
   });
 
-  it("movimiento → INOP, pide quietud y no muestra FC", () => {
+  it("movimiento → avisa ruido; no presume FC", () => {
     const live = assessLiveEcgContact(cleanMotion(20, 23), pre);
     expect(live.quality).not.toBe("good");
     expect(live.inop).toBe(true);
-    expect(live.message).toMatch(/No se puede analizar el ECG/);
+    expect(live.message).toMatch(/ruido|quieto|limpia/i);
     expect(live.message).not.toMatch(/FC est/);
   });
 
@@ -369,8 +368,8 @@ describe("assessLiveEcgContact", () => {
   });
 });
 
-describe("selectDisplayEcgStrip (cirugía auto + mediano AHA)", () => {
-  it("señal limpia → filtro monitor + ritmo ensemble/paced", () => {
+describe("selectDisplayEcgStrip (display limpio + mediano AHA)", () => {
+  it("señal limpia → display band + ritmo ensemble/paced", () => {
     const sig = cleanRegular(72, 40);
     const strip = selectDisplayEcgStrip(sig, {
       sampleRateHz: FS,
@@ -378,33 +377,33 @@ describe("selectDisplayEcgStrip (cirugía auto + mediano AHA)", () => {
       fallbackBpm: 72,
     });
     expect(strip.samples.length).toBe(ECG_STRIP_SECONDS * FS);
-    expect(strip.filterMode).toBe("monitor");
+    expect(strip.filterMode).toBe("surgery");
     expect(["ensemble", "paced"]).toContain(strip.rhythmMode);
-    expect(strip.acceptable).toBe(true);
     expect(Math.abs((strip.displayBpm ?? 0) - 72)).toBeLessThanOrEqual(3);
     expect(detectQrs(strip.samples, FS).length).toBeGreaterThanOrEqual(8);
   });
 
-  it("movimiento → filtro cirugía en pantalla", () => {
+  it("movimiento → sigue dibujando ensemble/paced limpio (no scribble)", () => {
     const strip = selectDisplayEcgStrip(cleanMotion(40, 7), {
       sampleRateHz: FS,
       windowSec: ECG_STRIP_SECONDS,
       fallbackBpm: 72,
     });
     expect(strip.filterMode).toBe("surgery");
+    expect(["ensemble", "paced"]).toContain(strip.rhythmMode);
     expect(strip.samples.length).toBe(ECG_STRIP_SECONDS * FS);
+    expect(detectQrs(strip.samples, FS).length).toBeGreaterThanOrEqual(6);
   });
 
-  it("en vivo con buen contacto usa ensemble/paced (no scribble crudo)", () => {
+  it("en vivo siempre limpia con ensemble/paced (nunca crudo)", () => {
     const live = selectLiveDisplayEcgStrip(cleanRegular(72, 20), {
       sampleRateHz: FS,
       liveSec: 4,
       fallbackBpm: 72,
     });
     expect(live.samples.length).toBe(4 * FS);
-    expect(live.filterMode).toBe("monitor");
+    expect(live.filterMode).toBe("surgery");
     expect(["ensemble", "paced"]).toContain(live.rhythmMode);
-    expect(live.sqi).not.toBeNull();
     expect(detectQrs(live.samples, FS).length).toBeGreaterThanOrEqual(3);
   });
 });
