@@ -74,9 +74,8 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 ### 3.4 Pantalla (paciente) vs cribado
 
 - **Cribado** (`analyzeEcgWave`): siempre sobre señal **monitor** 0.67–40 Hz. No usa cirugía ni plantillas.
-- **INOP en vivo** (`assessLiveEcgContact` → `inop`): si calidad ≠ good (movimiento, lead-off, saturación), el kiosko **no dibuja** la onda y muestra «No se puede analizar el ECG» (estilo Philips Cannot Analyze / Mindray noise). Solo con señal buena se pinta el trazo.
-- **En vivo** (`selectLiveDisplayEcgStrip`): últimos 4 s; si SQI &lt; 0.66 → estrecha a **cirugía 1–20 Hz** (Mindray/EDAN). Conserva NaN de contacto. Se usa solo cuando no hay INOP.
-- **Final** (`selectDisplayEcgStrip`): misma regla de filtro + **complejo mediano AHA** (`buildMeasuredRhythmWave` ensemble) o paced al RR/SpO₂ si no hay plantilla estable. Si la medición completa es no confiable → rechazo INOP (no se guarda como done).
+- **En vivo** (`selectLiveDisplayEcgStrip`): últimos 4 s; si SQI &lt; 0.66 → estrecha a **cirugía 1–20 Hz** (Mindray/EDAN). Conserva NaN de contacto.
+- **Final** (`selectDisplayEcgStrip`): misma regla de filtro + **complejo mediano AHA** (`buildMeasuredRhythmWave` ensemble) o paced al RR/SpO₂ si no hay plantilla estable.
 - `selectClinicalEcgStrip` / `selectLiveClinicalEcgStrip` siguen disponibles para revisión de la señal medida sin reconstruir.
 - Cruce de fuentes en `analyzeEcgWave` (+ chips): SpO₂, FC ECG, FC aparato si SQI alto.
 
@@ -97,6 +96,6 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 
 ## 5. Límite físico (lo que el software no arregla)
 
-Con las manos quietas, el trazo limpio muestra QRS reales y regulares, y la FC estimada coincide con la del propio aparato (72 vs 70 lpm, 69 vs 69 lpm en las capturas del 2026-12-01). Cuando hay movimiento o temblor, el artefacto ocupa la misma banda que el ECG (0.67–10 Hz) y ningún filtro legítimo lo separa. La mejora ahí es de contacto: dedos firmes, manos apoyadas, sin hablar. Por eso el kiosko declara **INOP** en vivo (oculta la onda), rechaza la medición si no hay tramos confiables y no inventa una FC.
+Con las manos quietas, el trazo limpio muestra QRS reales y regulares, y la FC estimada coincide con la del propio aparato (72 vs 70 lpm, 69 vs 69 lpm en las capturas del 2026-12-01). Cuando hay movimiento o temblor, el artefacto ocupa la misma banda que el ECG (0.67–10 Hz) y ningún filtro legítimo lo separa. La mejora ahí es de contacto: dedos firmes, manos apoyadas, sin hablar. Por eso el kiosko avisa en vivo, muestra el mejor tramo y no inventa una FC cuando ningún tramo es confiable.
 
 El lead de dedos equivale aproximadamente a una derivación I. No es un ECG de 12 derivaciones ni un diagnóstico; la FC oficial sigue siendo la del oxímetro.
