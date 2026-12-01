@@ -519,12 +519,12 @@ export function assessLiveEcgContact(
     return {
       quality: "fair",
       peakCount: r.peakCount,
-      message: `Señal aceptable — mantenga los dedos hasta completar 1.5 min${beatTip}${hrTip}`,
+      message: `Señal aceptable — complete 1.5 min o toque Ya terminó${beatTip}${hrTip}`,
     };
   }
   return {
     quality: "good",
     peakCount: r.peakCount,
-    message: `Buena señal — siga quieto hasta completar 1.5 min${beatTip}${hrTip}`,
+    message: `Buena señal — complete 1.5 min o toque Ya terminó${beatTip}${hrTip}`,
   };
 }

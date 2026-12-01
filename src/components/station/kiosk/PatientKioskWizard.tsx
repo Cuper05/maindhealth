@@ -3179,10 +3179,10 @@ export function PatientKioskWizard() {
           }
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
-          capturingLabel="Capturando 1.5 min…"
-          captureHelp="Encienda el MD100C_P y ponga los dedos ~1.5 min. El pulso lo tomamos con el oxímetro. El cribado no es un diagnóstico."
+          capturingLabel="Ya terminó"
+          captureHelp="Encienda el MD100C_P y ponga los dedos. La captura dura ~1.5 min sola; puede tocar Ya terminó antes si quiere. El pulso lo tomamos con el oxímetro. El cribado no es un diagnóstico."
           capturing={ecgCapturing}
-          captureCanConfirm={false}
+          captureCanConfirm
           hideGuideWhenReading
           illustrationSlot={
             ecgCapturing ? (
