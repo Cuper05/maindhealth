@@ -335,6 +335,32 @@ export function buildPatientSinusStrip(opts?: {
 }
 
 /**
+ * Barrido vivo: ventana fija que AVANZA con elapsedSec.
+ * (Antes se crecía la tira hasta 30 s y luego se congelaba el canvas.)
+ */
+export function buildPatientSinusLive(opts: {
+  bpm?: number | null;
+  elapsedSec: number;
+  windowSec?: number;
+  sampleRateHz?: number;
+}): number[] {
+  const fs = opts.sampleRateHz ?? PATIENT_SINUS_DISPLAY_HZ;
+  const windowSec = Math.max(2, opts.windowSec ?? 3);
+  const bpm = clampDisplayBpm(opts.bpm);
+  const rr = 60 / bpm;
+  const n = Math.max(60, Math.round(fs * windowSec));
+  const tEnd = Math.max(windowSec, opts.elapsedSec);
+  const t0 = tEnd - windowSec;
+  const tR = Math.min(0.28, rr * 0.32);
+  const out: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const tBeat = (t0 + i / fs) % rr;
+    out.push(Math.round(512 + ecgsynBeatDelta(tBeat, tR, rr, 1, fs)));
+  }
+  return out;
+}
+
+/**
  * Vista paciente educativa.
  * - Prioridad FC: fallbackBpm (oxímetro / FC estimada mostrada en UI).
  * - Tira fija ~9 s @ 100 Hz para que el downsample del canvas no mate el QRS.
