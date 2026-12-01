@@ -72,10 +72,10 @@ Fuentes: Lourenço et al. finger ECG biometrics; documentación ChoiceMMed MD100
 | Capa | Qué usa | Por qué |
 |------|---------|---------|
 | **Cribado** (`analyzeEcgWave`) | Señal **real** preprocesada (strip + IIR) | No diagnóstico; FC/flags sobre datos del sensor |
-| **Vista paciente / demo** | Morfología **ECGSYN/gaussiana** anclada a **R reales** (RR e irregularidad reales) | El trazo BLE filtrado a ~60 Hz a menudo no muestra PQRST legible |
-| **Filtro de monitor** | HP ~0.5 Hz, LP ~18–40 Hz según modo, notch 60 Hz si `fs` lo permite | Alineado a modos Monitoring/Filter de monitores |
+| **Vista paciente** (`interpretAsSinusRhythmWave`) | 1) Kalman + R reales → 2) **ensemble average** de latidos si parece sinusal → 3) si no, **ECGSYN** anclado a R/RR reales | El lead de dedos crudo/Kalman rara vez muestra PQRST legible; la interpretación reconstruye ritmo sinusal a partir de la medición |
+| **Filtro de monitor** | HP ~0.5 Hz, LP ~18–40 Hz, notch 60 Hz, Kalman adaptativo | Limpieza previa a detección R / cribado |
 
-**No** presentar la vista ECGSYN como ECG diagnóstico de 12 derivaciones. Etiqueta UI: morfología educativa / ritmo según picos reales.
+**No** presentar la vista interpretada como ECG diagnóstico de 12 derivaciones. Etiqueta UI: “interpretación sinusal”.
 
 ## 5. Checklist de implementación
 

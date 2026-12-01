@@ -75,7 +75,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista paciente: señal real del MD100C_P limpiada con filtro de Kalman (no simulada); el cribado usa la misma señal (no es diagnóstico)."
+          ? " Vista paciente: interpretación a ritmo sinusal (ensemble de latidos reales o modelo PQRST anclado a R/RR medidos). El cribado usa la señal cruda filtrada (no es diagnóstico)."
           : null}
       </p>
     </div>
