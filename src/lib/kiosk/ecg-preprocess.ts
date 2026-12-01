@@ -330,6 +330,104 @@ export function preprocessEcgWave(
   return filterEcgClinical(repaired, fs);
 }
 
+/**
+ * Kalman 1D adaptativo sobre la señal REAL (no simula PQRST).
+ * - Q alto en innovaciones grandes → conserva QRS.
+ * - Q bajo en reposo → baseline limpia tipo monitor.
+ * Con `smooth: true` hace pasada ida+vuelta (casi cero lag) para la tira final.
+ */
+export function kalmanFilterEcg(
+  samples: number[],
+  opts?: { sampleRateHz?: number; smooth?: boolean },
+): number[] {
+  const pts = (samples ?? []).filter((n) => Number.isFinite(n));
+  if (pts.length < 3) return pts.slice();
+
+  const forwardPass = (xs: number[]): number[] => {
+    const n = xs.length;
+    const absDiff: number[] = [];
+    for (let i = 1; i < n; i++) absDiff.push(Math.abs(xs[i]! - xs[i - 1]!));
+    absDiff.sort((a, b) => a - b);
+    const mad = absDiff[Math.floor(absDiff.length / 2)] ?? 1;
+    const sigma = Math.max(0.8, mad * 1.4826);
+    const R = sigma * sigma; // ruido de medición
+    const qBase = (sigma * sigma) * 0.12;
+
+    let x = xs[0]!;
+    let P = R;
+    const out = new Array<number>(n);
+    out[0] = x;
+
+    for (let i = 1; i < n; i++) {
+      const z = xs[i]!;
+      const innov = z - x;
+      // Adaptativo: en el QRS la innovación crece → más confianza al dato.
+      const qScale = 1 + Math.min(25, (innov * innov) / Math.max(R, 1e-6));
+      const Q = qBase * qScale;
+
+      P = P + Q;
+      const K = P / (P + R);
+      x = x + K * innov;
+      P = (1 - K) * P;
+      out[i] = x;
+    }
+    return out;
+  };
+
+  const fwd = forwardPass(pts);
+  if (!opts?.smooth) return fwd;
+
+  const rev = forwardPass(pts.slice().reverse()).reverse();
+  const out = new Array<number>(pts.length);
+  for (let i = 0; i < pts.length; i++) {
+    out[i] = 0.5 * (fwd[i]! + rev[i]!);
+  }
+  return out;
+}
+
+export type PatientKalmanWaveOptions = {
+  sampleRateHz?: number;
+  /** Segundos finales del trazado (vivo / tira). */
+  windowSec?: number;
+  /** Si true, la entrada ya viene de preprocessEcgWave. */
+  alreadyPreprocessed?: boolean;
+  /** Ancla visual tipo papel (~512). */
+  paperBaseline?: number;
+};
+
+/**
+ * Onda REAL para vista paciente: preprocess clínico + Kalman suave.
+ * No inventa latidos; solo limpia ruido del lead de dedos.
+ */
+export function preparePatientKalmanWave(
+  raw: number[],
+  options: PatientKalmanWaveOptions = {},
+): number[] {
+  const fs = options.sampleRateHz ?? DEFAULT_FS;
+  const finite = (raw ?? []).filter((n) => Number.isFinite(n));
+  if (finite.length === 0) return [];
+
+  let pts = options.alreadyPreprocessed
+    ? finite.slice()
+    : preprocessEcgWave(finite, { sampleRateHz: fs });
+
+  const windowSec = options.windowSec;
+  if (windowSec && windowSec > 0 && pts.length > fs * windowSec) {
+    pts = pts.slice(-Math.round(fs * windowSec));
+  }
+  if (pts.length < 8) return pts;
+
+  // Vivo: solo forward (menos lag). Final: ida+vuelta más limpio.
+  const smooth = !windowSec || windowSec >= 6;
+  const kal = kalmanFilterEcg(pts, { sampleRateHz: fs, smooth });
+
+  // Siempre anclar a baseline de papel para el canvas paciente.
+  const baseline = options.paperBaseline ?? 512;
+  const mean =
+    kal.reduce((a, b) => a + b, 0) / Math.max(1, kal.length);
+  return kal.map((v) => v - mean + baseline);
+}
+
 /** Energía RMS de una banda (aprox. DFT goertzel / tono puro). */
 export function toneRms(samples: number[], fs: number, freqHz: number): number {
   if (!samples.length) return 0;

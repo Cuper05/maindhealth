@@ -10,8 +10,8 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildSyntheticEcgWave,
-  buildMeasuredSinusWave,
 } from "@/lib/kiosk/station-ecg";
+import { preparePatientKalmanWave } from "@/lib/kiosk/ecg-preprocess";
 import {
   analyzeEcgWave,
   assessLiveEcgContact,
@@ -3189,21 +3189,21 @@ export function PatientKioskWizard() {
               <EcgWaveform
                 samples={
                   ecgWave.length > 0
-                    ? buildMeasuredSinusWave(ecgWave, {
-                        sampleRateHz: ecgSampleRateRef.current,
-                        fallbackBpm:
-                          Number(vitalsDraft.heartRate) ||
-                          Number(vitalsDraft.ecgEstimatedHr) ||
-                          72,
+                    ? preparePatientKalmanWave(ecgWave, {
+                        sampleRateHz: ecgSampleRateRef.current ?? 125,
                         windowSec: 3,
+                        alreadyPreprocessed: true,
                       })
                     : ecgWave
                 }
                 live
-                liveWindow={300}
+                liveWindow={Math.max(
+                  180,
+                  Math.round((ecgSampleRateRef.current ?? 125) * 3),
+                )}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG (sinusal · R reales)"
+                label="ECG (real · Kalman)"
                 variant="paper"
               />
             ) : undefined
@@ -3219,19 +3219,19 @@ export function PatientKioskWizard() {
                 />
                 {ecgWave.length > 0 ? (
                   <EcgWaveform
-                    samples={buildMeasuredSinusWave(ecgWave, {
-                      sampleRateHz: ecgSampleRateRef.current,
-                      fallbackBpm:
-                        Number(vitalsDraft.heartRate) ||
-                        Number(vitalsDraft.ecgEstimatedHr) ||
-                        72,
+                    samples={preparePatientKalmanWave(ecgWave, {
+                      sampleRateHz: ecgSampleRateRef.current ?? 125,
                       windowSec: 9,
+                      alreadyPreprocessed: true,
                     })}
                     live={false}
-                    liveWindow={300}
+                    liveWindow={Math.max(
+                      180,
+                      Math.round((ecgSampleRateRef.current ?? 125) * 3),
+                    )}
                     height={220}
                     className="min-h-0 flex-1"
-                    label="ECG (sinusal · R reales)"
+                    label="ECG (real · Kalman)"
                     variant="paper"
                   />
                 ) : null}

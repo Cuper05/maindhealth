@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   filterEcgClinical,
+  kalmanFilterEcg,
+  preparePatientKalmanWave,
   preprocessEcgWave,
   repairContactGaps,
   stripProtocolConstant,
@@ -26,6 +28,41 @@ describe("repairContactGaps", () => {
     expect(out.slice(2, 6).every((v) => v > 50)).toBe(true);
     expect(out[2]!).toBeGreaterThan(120);
     expect(out[2]!).toBeLessThan(140);
+  });
+});
+
+describe("kalmanFilterEcg", () => {
+  it("atenúa ruido blanco sin borrar un pico tipo R", () => {
+    const clean: number[] = [];
+    for (let i = 0; i < 300; i++) {
+      let y = 0;
+      const d = Math.abs(i - 150);
+      if (d <= 3) y = 200 * (1 - d / 3) ** 2;
+      clean.push(y);
+    }
+    const noisy = clean.map((v, i) => v + ((i * 17) % 7) - 3);
+    const out = kalmanFilterEcg(noisy, { sampleRateHz: 100, smooth: true });
+    let rawNoise = 0;
+    let filtNoise = 0;
+    for (let i = 1; i < noisy.length; i++) {
+      if (i > 140 && i < 160) continue; // fuera del QRS
+      rawNoise += Math.abs(noisy[i]! - noisy[i - 1]!);
+      filtNoise += Math.abs(out[i]! - out[i - 1]!);
+    }
+    expect(filtNoise).toBeLessThan(rawNoise * 0.85);
+    expect(Math.max(...out)).toBeGreaterThan(80);
+  });
+
+  it("preparePatientKalmanWave mantiene longitud de ventana", () => {
+    const raw = Array.from({ length: 1000 }, (_, i) => 100 + Math.sin(i / 8) * 30);
+    const out = preparePatientKalmanWave(raw, {
+      sampleRateHz: 100,
+      windowSec: 3,
+      alreadyPreprocessed: true,
+    });
+    expect(out.length).toBe(300);
+    const mean = out.reduce((a, b) => a + b, 0) / out.length;
+    expect(Math.abs(mean - 512)).toBeLessThan(5);
   });
 });
 
