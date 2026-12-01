@@ -225,18 +225,23 @@ export function interpretEcgAnalysis(
     ["bradycardia", "tachycardia", "irregular", "possible_af"].includes(f),
   );
 
+  // Sin tramo confiable el cribado no evaluó el ritmo: no decir «sin hallazgos».
+  const unreliable = !clinical && flags.includes("low_confidence");
+
   let valueText = "Ritmo aparente regular";
   if (poor) valueText = "Señal insuficiente";
   else if (flags.includes("possible_af")) valueText = "Sospecha irreg. tipo FA";
   else if (flags.includes("irregular")) valueText = "Ritmo irregular";
   else if (flags.includes("bradycardia")) valueText = "Posible bradicardia";
   else if (flags.includes("tachycardia")) valueText = "Posible taquicardia";
-  else if (ecgQuality === "fair") valueText = "Calidad aceptable";
+  else if (unreliable) valueText = "Trazado con movimiento";
+  else if (ecgQuality === "fair") valueText = "Trazado con algo de ruido";
 
   let band: VitalBand = "normal";
   if (poor) band = "info";
   else if (clinical) band = "high";
-  else if (ecgQuality === "fair" || flags.includes("hr_mismatch")) band = "info";
+  else if (unreliable || ecgQuality === "fair" || flags.includes("hr_mismatch"))
+    band = "info";
 
   void ecgRhythm;
   return {
@@ -248,7 +253,9 @@ export function interpretEcgAnalysis(
       ? "Señal insuficiente — conviene repetir"
       : clinical
         ? "Cribado con hallazgo — el médico lo revisará"
-        : "Sin hallazgos de cribado — el médico interpreta el caso",
+        : unreliable
+          ? "Ritmo no evaluado por movimiento — puede repetir sin moverse"
+          : "Sin hallazgos de cribado — el médico interpreta el caso",
   };
 }
 

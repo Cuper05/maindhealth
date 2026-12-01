@@ -10,15 +10,19 @@ Servicio local en `http://127.0.0.1:3928`.
 - Comandos de activación (del script de prueba / `ecg.py`):
   - `01 00`
   - `55 AA 20 00 00 00 20`
-- Entrega la **onda en vivo** (`wave` en `GET /progress`) para el trazado del kiosko.
-- **No** entrega frecuencia cardiaca: los **lpm** los toma el oxímetro CMS50D+.
+- Entrega la **onda cruda** (`wave`, cuentas del ADC de 12 bits a 250 Hz, `waveFormat: "adc12"`): últimos 20 s en `GET /progress` y la medición completa en `POST /read`.
+- Aquí **no se filtra ni se genera nada**. La limpieza (filtro de monitor 0.67–40 Hz + notch 60 Hz) vive en `src/lib/kiosk/ecg-preprocess.ts`.
+- La frecuencia cardiaca oficial la toma el oxímetro CMS50D+.
 
-### Decodificación de onda (ChoiceMMed / capturas reales)
+### Decodificación de onda (verificada contra capturas reales)
 
-1. Pares BLE ~11 Hz: `55 AA 22 22 00` + 5×`[LO,HI,FLAG]`, luego paquete 20 B con 6×`[LO,HI,FLAG]`.
-2. Amplitud útil = **LO** → ~125 Hz de trazo (no tomar solo `data[3]`).
-3. Legacy: trama `0x01` + 5×`[LO,HI,FLAG]` uint16 y strip del constante ~34.
-4. Vista paciente: morfología PQRST educativa a la FC del trazado; cribado sobre señal real.
+1. Cada trama son dos notificaciones BLE de 20 B, ~11.4 tramas/s: `55 AA 22 22 00` + 15 B de muestras, luego 18 B de muestras + 1 B de estado + 1 B de checksum.
+2. Checksum = suma de los bytes de la trama (índice 2 al penúltimo) módulo 256. Trama con checksum malo se descarta entera.
+3. Muestras de **12 bits, dos por cada 3 bytes**: `A = (b0 << 4) | (b1 >> 4)`, `B = ((b1 & 0x0F) << 8) | b2` → 22 muestras por trama = **250 Hz**.
+4. Dedos fuera: el ADC se pega a sus rieles (728 / 3368) y el aparato deja de transmitir (`55 AA 24 02 00 01 …`). El tiempo en pausa se rellena con ceros para conservar el eje de tiempo; el kiosko lo dibuja como hueco.
+5. El byte de estado parece ser la FC que calcula el aparato; se guarda en la captura (`deviceHr`) solo como referencia.
+
+Detalle, fuentes y pruebas: `docs/ecg-monitor-wave-generation.md`.
 
 ## Una sola vez
 
@@ -32,7 +36,7 @@ Requiere Python 3 y el paquete `bleak`. Bluetooth de la PC encendido.
 
 1. Encender el MD100C_P cerca de la estación
 2. Tocar **Leer electrocardiograma**
-3. Dedos en las placas ~30 s (ver onda en pantalla)
+3. Dedos firmes en las placas ~1.5 min, manos apoyadas y sin hablar (ver onda en pantalla)
 4. Tocar **Ya terminó**
 
 ## Arranque

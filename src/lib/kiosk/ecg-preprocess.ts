@@ -1,27 +1,51 @@
 /**
- * Preprocesamiento clínico de ECG (MD100C_P / ChoiceMMed).
- * Señal REAL (sin template): strip ~34 → mediana → anti-Nyquist →
- * HP ~0.5 Hz → LP ~18 Hz → MA corta. IIR biquad (Z / bilineal).
- * Suavizado moderado: se ve limpia sin aplastar el trazo.
+ * Limpieza de ECG crudo (MD100C_P / ChoiceMMed: 250 Hz, ADC 12 bits).
+ *
+ * Solo filtrado lineal de fase cero sobre la señal medida. Aquí no se
+ * sintetiza, promedia ni redibuja ningún latido: lo que sale es lo que midió
+ * el sensor, dentro de la banda de un monitor de paciente.
+ *
+ * Banda (ver docs/ecg-monitor-wave-generation.md):
+ *  - Pasa-altas 0.67 Hz de fase cero: límite que AHA/ACCF/HRS 2007 e
+ *    IEC 60601-2-27 admiten para filtros digitales sin distorsión de fase
+ *    (quita deriva de línea base sin deformar el ST).
+ *  - Notch 60 Hz (red eléctrica MX).
+ *  - Pasa-bajas 40 Hz: modo «monitor» (0.5/0.67–40 Hz) para ruido muscular.
+ * Fase cero = pasada ida y vuelta (Kligfield 2007, ref. 41; igual que
+ * scipy.signal.filtfilt / NeuroKit2 / BioSPPy).
  */
 
-export type EcgPreprocessOptions = {
+/** Tasa nominal del MD100C_P (ficha del fabricante y medida en capturas). */
+export const MD100C_SAMPLE_RATE_HZ = 250;
+
+export const ECG_FILTER = {
+  highpassHz: 0.67,
+  lowpassHz: 40,
+  notchHz: 60,
+  notchQ: 30,
+} as const;
+
+/** Banda de detección de QRS de Pan & Tompkins (1985). */
+export const QRS_BAND = { lowHz: 5, highHz: 15 } as const;
+
+/**
+ * Rieles del ADC de 12 bits vistos en capturas reales (728 y 3368):
+ * amplificador saturado = dedos fuera de las placas. No es señal cardiaca.
+ */
+export const ADC12_RAIL_LOW = 736;
+export const ADC12_RAIL_HIGH = 3360;
+/** Margen alrededor de la saturación (recuperación del amplificador). */
+const LEAD_OFF_MARGIN_SEC = 0.25;
+
+export type EcgWaveFormat = "adc12" | "unknown";
+
+export type CleanEcgOptions = {
   sampleRateHz?: number;
-  /** Si true, no vuelve a quitar el ~34. */
-  alreadyStripped?: boolean;
+  /** "adc12" activa la detección de dedos fuera por saturación del ADC. */
+  format?: EcgWaveFormat;
 };
 
-const DEFAULT_FS = 60;
-const HP_HZ = 0.5;
-/** Monitor suave (no muscle agresivo): conserva más detalle del QRS. */
-const LP_MONITOR_HZ = 18;
-const NOTCH_HZ = 60;
-/** Q Butterworth ≈ 1/√2. */
-const BUTTER_Q = 1 / Math.SQRT2;
-/** Notch estrecho (red eléctrica MX 60 Hz). */
-const NOTCH_Q = 30;
-
-type BiquadCoeffs = {
+type Biquad = {
   b0: number;
   b1: number;
   b2: number;
@@ -29,406 +53,250 @@ type BiquadCoeffs = {
   a2: number;
 };
 
+/** Q de las secciones de un Butterworth de orden par. */
+function butterworthQs(order: number): number[] {
+  const qs: number[] = [];
+  for (let k = 0; k < order / 2; k++) {
+    qs.push(1 / (2 * Math.cos(((2 * k + 1) * Math.PI) / (2 * order))));
+  }
+  return qs;
+}
+
 /**
- * Quita el canal constante ~34 intercalado (MD100C_P).
- * Si no, el trazo se ve triangular en lugar de onda biológica.
+ * Al filtrar ida y vuelta la atenuación se duplica (−6 dB en el corte).
+ * Este factor mueve el corte de diseño para que el −3 dB del conjunto
+ * quede en la frecuencia nominal.
  */
-export function stripProtocolConstant(raw: number[]): number[] {
-  const pts = raw.filter((n) => Number.isFinite(n));
-  if (pts.length < 4) return pts;
+function zeroPhaseCorrection(order: number): number {
+  return Math.pow(Math.SQRT2 - 1, 1 / (2 * order));
+}
 
-  const even = pts.filter((_, i) => i % 2 === 0);
-  const odd = pts.filter((_, i) => i % 2 === 1);
-
-  const mostlyConstant = (xs: number[]): { ok: boolean; val: number } => {
-    if (!xs.length) return { ok: false, val: 0 };
-    const counts = new Map<number, number>();
-    for (const x of xs) counts.set(x, (counts.get(x) ?? 0) + 1);
-    let best = xs[0]!;
-    let n = 0;
-    for (const [v, c] of counts) {
-      if (c > n) {
-        best = v;
-        n = c;
-      }
-    }
-    return { ok: n >= Math.max(2, Math.floor(xs.length * 0.65)), val: best };
+/** Biquads RBJ (transformada bilineal con pre-warping), a0 normalizado. */
+function lowpassSection(fs: number, f0: number, q: number): Biquad {
+  const w0 = (2 * Math.PI * f0) / fs;
+  const cosw = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * q);
+  const a0 = 1 + alpha;
+  return {
+    b0: (1 - cosw) / 2 / a0,
+    b1: (1 - cosw) / a0,
+    b2: (1 - cosw) / 2 / a0,
+    a1: (-2 * cosw) / a0,
+    a2: (1 - alpha) / a0,
   };
-
-  const e = mostlyConstant(even);
-  const o = mostlyConstant(odd);
-  if (e.ok && !o.ok && e.val >= 20 && e.val <= 45) return odd;
-  if (o.ok && !e.ok && o.val >= 20 && o.val <= 45) return even;
-
-  const counts = new Map<number, number>();
-  for (const x of pts) counts.set(x, (counts.get(x) ?? 0) + 1);
-  let mode = pts[0]!;
-  let modeN = 0;
-  for (const [v, c] of counts) {
-    if (c > modeN) {
-      mode = v;
-      modeN = c;
-    }
-  }
-  if (
-    modeN >= Math.max(3, Math.floor(pts.length * 0.35)) &&
-    mode >= 20 &&
-    mode <= 45
-  ) {
-    const cleaned = pts.filter((p) => p !== mode);
-    if (cleaned.length >= 2) return cleaned;
-  }
-  return pts;
 }
 
-/** Mediana móvil (odd window) — rechaza spikes de contacto/BLE. */
-export function medianFilter(samples: number[], window = 5): number[] {
-  const w = Math.max(3, window | 0);
-  const odd = w % 2 === 1 ? w : w + 1;
-  const half = Math.floor(odd / 2);
-  const out = new Array<number>(samples.length);
-  for (let i = 0; i < samples.length; i++) {
-    const buf: number[] = [];
-    for (let j = i - half; j <= i + half; j++) {
-      const idx = j < 0 ? 0 : j >= samples.length ? samples.length - 1 : j;
-      buf.push(samples[idx]!);
-    }
-    buf.sort((a, b) => a - b);
-    out[i] = buf[Math.floor(buf.length / 2)]!;
-  }
-  return out;
+function highpassSection(fs: number, f0: number, q: number): Biquad {
+  const w0 = (2 * Math.PI * f0) / fs;
+  const cosw = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * q);
+  const a0 = 1 + alpha;
+  return {
+    b0: (1 + cosw) / 2 / a0,
+    b1: -(1 + cosw) / a0,
+    b2: (1 + cosw) / 2 / a0,
+    a1: (-2 * cosw) / a0,
+    a2: (1 - alpha) / a0,
+  };
+}
+
+function notchSection(fs: number, f0: number, q: number): Biquad {
+  const w0 = (2 * Math.PI * f0) / fs;
+  const cosw = Math.cos(w0);
+  const alpha = Math.sin(w0) / (2 * q);
+  const a0 = 1 + alpha;
+  return {
+    b0: 1 / a0,
+    b1: (-2 * cosw) / a0,
+    b2: 1 / a0,
+    a1: (-2 * cosw) / a0,
+    a2: (1 - alpha) / a0,
+  };
 }
 
 /**
- * Media de 2 taps: mata oscilación a Nyquist (diente de sierra sample-a-sample)
- * típica si queda residuo del canal intercalado.
+ * Frecuencia de diseño que deja el −3 dB del conjunto ida-y-vuelta justo en
+ * `cutoffHz`. El factor se aplica en el dominio analógico (pre-warping de la
+ * bilineal), así el corte queda exacto también cerca de Nyquist.
  */
-export function antiNyquistAverage(samples: number[]): number[] {
-  if (samples.length < 2) return samples.slice();
-  const out = new Array<number>(samples.length);
-  out[0] = samples[0]!;
-  for (let i = 1; i < samples.length; i++) {
-    out[i] = 0.5 * (samples[i]! + samples[i - 1]!);
-  }
-  return out;
+function designFrequency(fs: number, cutoffHz: number, factor: number): number {
+  return (fs / Math.PI) * Math.atan(Math.tan((Math.PI * cutoffHz) / fs) * factor);
 }
 
-/** Media móvil corta (FIR) para remate visual sin inventar latidos. */
-export function movingAverage(samples: number[], window: number): number[] {
-  const w = Math.max(3, window | 0);
-  const half = Math.floor(w / 2);
-  const out = new Array<number>(samples.length);
-  for (let i = 0; i < samples.length; i++) {
-    let sum = 0;
-    let n = 0;
-    for (let j = i - half; j <= i + half; j++) {
-      if (j < 0 || j >= samples.length) continue;
-      sum += samples[j]!;
-      n++;
-    }
-    out[i] = sum / n;
-  }
-  return out;
+/** Pasa-altas Butterworth con −3 dB en `cutoffHz` tras la pasada ida y vuelta. */
+function zeroPhaseHighpass(fs: number, cutoffHz: number, order: number): Biquad[] {
+  const f0 = designFrequency(fs, cutoffHz, zeroPhaseCorrection(order));
+  return butterworthQs(order).map((q) => highpassSection(fs, f0, q));
 }
 
-/** Direct Form II Transposed — H(z) = (b0 + b1 z⁻¹ + b2 z⁻²) / (1 + a1 z⁻¹ + a2 z⁻²). */
-function applyBiquad(samples: number[], c: BiquadCoeffs): number[] {
-  let z1 = 0;
-  let z2 = 0;
-  const out = new Array<number>(samples.length);
-  for (let i = 0; i < samples.length; i++) {
-    const x = samples[i]!;
-    const y = c.b0 * x + z1;
-    z1 = c.b1 * x - c.a1 * y + z2;
-    z2 = c.b2 * x - c.a2 * y;
+/** Pasa-bajas Butterworth con −3 dB en `cutoffHz` tras la pasada ida y vuelta. */
+function zeroPhaseLowpass(fs: number, cutoffHz: number, order: number): Biquad[] {
+  const f0 = designFrequency(fs, cutoffHz, 1 / zeroPhaseCorrection(order));
+  return butterworthQs(order).map((q) => lowpassSection(fs, f0, q));
+}
+
+/**
+ * Una pasada causal. El estado arranca en régimen permanente para una
+ * entrada constante x[0], así no hay escalón de arranque.
+ */
+function runBiquad(x: number[], c: Biquad): number[] {
+  const n = x.length;
+  const out = new Array<number>(n);
+  if (n === 0) return out;
+  const dcGain = (c.b0 + c.b1 + c.b2) / (1 + c.a1 + c.a2);
+  let x1 = x[0]!;
+  let x2 = x1;
+  let y1 = dcGain * x1;
+  let y2 = y1;
+  for (let i = 0; i < n; i++) {
+    const xi = x[i]!;
+    const y = c.b0 * xi + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2;
+    x2 = x1;
+    x1 = xi;
+    y2 = y1;
+    y1 = y;
     out[i] = y;
   }
   return out;
 }
 
-/** Coeficientes RBJ cookbook (bilineal), normalizados a a0 = 1. */
-function butterworthLowpass(fs: number, f0: number, q = BUTTER_Q): BiquadCoeffs {
-  const w0 = (2 * Math.PI * f0) / fs;
-  const cosw = Math.cos(w0);
-  const sinw = Math.sin(w0);
-  const alpha = sinw / (2 * q);
-  const b0 = (1 - cosw) / 2;
-  const b1 = 1 - cosw;
-  const b2 = (1 - cosw) / 2;
-  const a0 = 1 + alpha;
-  const a1 = -2 * cosw;
-  const a2 = 1 - alpha;
-  return {
-    b0: b0 / a0,
-    b1: b1 / a0,
-    b2: b2 / a0,
-    a1: a1 / a0,
-    a2: a2 / a0,
-  };
-}
-
-function butterworthHighpass(fs: number, f0: number, q = BUTTER_Q): BiquadCoeffs {
-  const w0 = (2 * Math.PI * f0) / fs;
-  const cosw = Math.cos(w0);
-  const sinw = Math.sin(w0);
-  const alpha = sinw / (2 * q);
-  const b0 = (1 + cosw) / 2;
-  const b1 = -(1 + cosw);
-  const b2 = (1 + cosw) / 2;
-  const a0 = 1 + alpha;
-  const a1 = -2 * cosw;
-  const a2 = 1 - alpha;
-  return {
-    b0: b0 / a0,
-    b1: b1 / a0,
-    b2: b2 / a0,
-    a1: a1 / a0,
-    a2: a2 / a0,
-  };
-}
-
-function notchFilter(fs: number, f0: number, q = NOTCH_Q): BiquadCoeffs {
-  const w0 = (2 * Math.PI * f0) / fs;
-  const cosw = Math.cos(w0);
-  const sinw = Math.sin(w0);
-  const alpha = sinw / (2 * q);
-  const b0 = 1;
-  const b1 = -2 * cosw;
-  const b2 = 1;
-  const a0 = 1 + alpha;
-  const a1 = -2 * cosw;
-  const a2 = 1 - alpha;
-  return {
-    b0: b0 / a0,
-    b1: b1 / a0,
-    b2: b2 / a0,
-    a1: a1 / a0,
-    a2: a2 / a0,
-  };
-}
-
 /**
- * Cadena monitor moderada (post-strip): mediana + anti-Nyquist + HP/LP + MA corta.
+ * Filtrado de fase cero: extensión impar en los bordes, pasada hacia
+ * adelante y pasada hacia atrás (mismo esquema que scipy.signal.filtfilt).
  */
-export function filterEcgClinical(
-  samples: number[],
-  sampleRateHz = DEFAULT_FS,
+function zeroPhaseFilter(
+  x: number[],
+  sections: Biquad[],
+  padSamples: number,
 ): number[] {
-  if (samples.length < 8) return samples.slice();
-  const fs = Math.max(20, Math.min(500, sampleRateHz));
-  const nyquist = fs / 2;
-
-  // 1) Mediana corta: spikes sin aplastar el QRS.
-  let y = medianFilter(samples, 3);
-  // 2) Una pasada anti-Nyquist (diente de sierra).
-  y = antiNyquistAverage(y);
-
-  const pad = Math.min(y.length, Math.round(fs * 1.2));
-  const x0 = y[0]!;
-  const padded = new Array<number>(pad + y.length);
-  for (let i = 0; i < pad; i++) padded[i] = x0;
-  for (let i = 0; i < y.length; i++) padded[pad + i] = y[i]!;
-
-  const hpCut = Math.min(HP_HZ, nyquist * 0.05);
-  y = applyBiquad(
-    padded,
-    butterworthHighpass(fs, Math.max(0.05, hpCut)),
-  );
-
-  // LP simple ~18 Hz (menos agresivo que muscle 8 Hz).
-  const lpCut = Math.min(LP_MONITOR_HZ, nyquist * 0.55);
-  if (lpCut > hpCut * 2) {
-    y = applyBiquad(y, butterworthLowpass(fs, lpCut));
+  const n = x.length;
+  if (n < 2 || sections.length === 0) return x.slice();
+  const pad = Math.max(0, Math.min(padSamples, n - 1));
+  const ext = new Array<number>(n + 2 * pad);
+  const first = x[0]!;
+  const last = x[n - 1]!;
+  for (let i = 0; i < pad; i++) {
+    ext[i] = 2 * first - x[pad - i]!;
+    ext[pad + n + i] = 2 * last - x[n - 2 - i]!;
   }
+  for (let i = 0; i < n; i++) ext[pad + i] = x[i]!;
 
-  if (NOTCH_HZ < nyquist * 0.92) {
-    y = applyBiquad(y, notchFilter(fs, NOTCH_HZ));
-  }
+  let y = ext;
+  for (const s of sections) y = runBiquad(y, s);
+  y.reverse();
+  for (const s of sections) y = runBiquad(y, s);
+  y.reverse();
+  return y.slice(pad, pad + n);
+}
 
-  y = y.slice(pad);
-
-  // Remate ligero ~50 ms (sin SG para no “jabonar” el trazo).
-  const maWin = Math.max(3, Math.round(fs * 0.05));
-  return movingAverage(y, maWin);
+function clampSampleRate(sampleRateHz: number | undefined): number {
+  const fs = sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
+  if (!Number.isFinite(fs) || fs < 20) return MD100C_SAMPLE_RATE_HZ;
+  return Math.min(2000, fs);
 }
 
 /**
- * MD100C_P: tramos planos bajos (~45) = pérdida de contacto / basura BLE.
- * Los rellena por interpolación lineal entre vecinos válidos.
+ * Marca las muestras sin contacto (ADC en el riel) más un margen.
+ * Devuelve null si no hay ninguna.
  */
-export function repairContactGaps(samples: number[], floorMax = 50): number[] {
-  const n = samples.length;
-  if (n < 3) return samples.slice();
-  const out = samples.slice();
-  const bad = new Array<boolean>(n).fill(false);
+function leadOffMask(raw: number[], fs: number): boolean[] | null {
+  const n = raw.length;
+  const margin = Math.round(fs * LEAD_OFF_MARGIN_SEC);
+  let mask: boolean[] | null = null;
+  for (let i = 0; i < n; i++) {
+    const v = raw[i]!;
+    if (v > ADC12_RAIL_LOW && v < ADC12_RAIL_HIGH) continue;
+    mask ??= new Array<boolean>(n).fill(false);
+    const from = Math.max(0, i - margin);
+    const to = Math.min(n - 1, i + margin);
+    for (let k = from; k <= to; k++) mask[k] = true;
+  }
+  return mask;
+}
 
+/** Puentea los tramos marcados con una recta para que el filtro no «timbre». */
+function bridgeMasked(raw: number[], mask: boolean[]): number[] {
+  const n = raw.length;
+  const out = raw.slice();
   let i = 0;
   while (i < n) {
-    const v = out[i]!;
-    if (!(v <= floorMax)) {
+    if (!mask[i]) {
       i += 1;
       continue;
     }
-    let j = i + 1;
-    while (j < n && out[j]! <= floorMax) j += 1;
-    const run = j - i;
-    // Un solo punto bajo puede ser S; runs >= 3 son contacto perdido.
-    if (run >= 3 || (run >= 2 && v <= 48)) {
-      for (let k = i; k < j; k++) bad[k] = true;
+    let j = i;
+    while (j < n && mask[j]) j += 1;
+    const left = i > 0 ? raw[i - 1]! : null;
+    const right = j < n ? raw[j]! : null;
+    for (let k = i; k < j; k++) {
+      if (left != null && right != null) {
+        const t = (k - i + 1) / (j - i + 1);
+        out[k] = left * (1 - t) + right * t;
+      } else {
+        out[k] = left ?? right ?? 0;
+      }
     }
     i = j;
   }
-
-  // Spikes sample-a-sample típicos del lead de dedos / BLE.
-  for (let k = 1; k < n - 1; k++) {
-    if (bad[k]) continue;
-    const a = out[k - 1]!;
-    const b = out[k]!;
-    const c = out[k + 1]!;
-    const jump = Math.abs(b - a);
-    const back = Math.abs(c - b);
-    const span = Math.abs(c - a);
-    if (jump > 70 && back > 70 && span < jump * 0.55) {
-      bad[k] = true;
-    }
-  }
-
-  for (let k = 0; k < n; k++) {
-    if (!bad[k]) continue;
-    let L = k - 1;
-    while (L >= 0 && bad[L]) L -= 1;
-    let R = k + 1;
-    while (R < n && bad[R]) R += 1;
-    if (L >= 0 && R < n) {
-      const t = (k - L) / (R - L);
-      out[k] = out[L]! * (1 - t) + out[R]! * t;
-    } else if (L >= 0) {
-      out[k] = out[L]!;
-    } else if (R < n) {
-      out[k] = out[R]!;
-    }
-  }
   return out;
 }
 
 /**
- * Tubería completa: strip ~34 → reparar gaps → filtro muscle/monitor.
- * Devuelve la misma longitud (post-strip); valores reales filtrados.
+ * Señal cruda del sensor → trazo limpio centrado en 0 (mismas unidades ADC,
+ * misma longitud). Los tramos sin contacto salen como NaN: se dibujan como
+ * hueco, no se rellenan con nada inventado.
  */
-export function preprocessEcgWave(
-  raw: number[],
-  options: EcgPreprocessOptions = {},
+export function cleanEcgSignal(
+  raw: number[] | undefined | null,
+  options: CleanEcgOptions = {},
 ): number[] {
-  const fs = options.sampleRateHz ?? DEFAULT_FS;
-  const finite = (raw ?? []).filter((n) => Number.isFinite(n));
-  if (finite.length === 0) return [];
-  const stripped = options.alreadyStripped
-    ? finite
-    : stripProtocolConstant(finite);
-  if (stripped.length < 8) return stripped;
-  const repaired = repairContactGaps(medianFilter(stripped, 5));
-  return filterEcgClinical(repaired, fs);
+  const x = (raw ?? []).filter((n) => Number.isFinite(n));
+  const n = x.length;
+  if (n === 0) return [];
+  const fs = clampSampleRate(options.sampleRateHz);
+
+  if (n < 8) {
+    const mean = x.reduce((a, b) => a + b, 0) / n;
+    return x.map((v) => v - mean);
+  }
+
+  const mask = options.format === "adc12" ? leadOffMask(x, fs) : null;
+  const input = mask ? bridgeMasked(x, mask) : x;
+
+  const nyquist = fs / 2;
+  const sections: Biquad[] = [
+    ...zeroPhaseHighpass(fs, ECG_FILTER.highpassHz, 2),
+  ];
+  if (ECG_FILTER.notchHz < nyquist * 0.9) {
+    sections.push(notchSection(fs, ECG_FILTER.notchHz, ECG_FILTER.notchQ));
+  }
+  if (ECG_FILTER.lowpassHz / zeroPhaseCorrection(4) < nyquist * 0.9) {
+    sections.push(...zeroPhaseLowpass(fs, ECG_FILTER.lowpassHz, 4));
+  }
+
+  const y = zeroPhaseFilter(input, sections, Math.round(fs * 2));
+  if (mask) {
+    for (let i = 0; i < n; i++) if (mask[i]) y[i] = Number.NaN;
+  }
+  return y;
 }
 
 /**
- * Kalman 1D adaptativo sobre la señal REAL (no simula PQRST).
- * - Q alto en innovaciones grandes → conserva QRS.
- * - Q bajo en reposo → baseline limpia tipo monitor.
- * Con `smooth: true` hace pasada ida+vuelta (casi cero lag) para la tira final.
+ * Banda de QRS de Pan & Tompkins (5–15 Hz), fase cero. Solo para detectar
+ * latidos; nunca se dibuja. Los NaN (sin contacto) entran como 0.
  */
-export function kalmanFilterEcg(
-  samples: number[],
-  opts?: { sampleRateHz?: number; smooth?: boolean },
-): number[] {
-  const pts = (samples ?? []).filter((n) => Number.isFinite(n));
-  if (pts.length < 3) return pts.slice();
-
-  const forwardPass = (xs: number[]): number[] => {
-    const n = xs.length;
-    const absDiff: number[] = [];
-    for (let i = 1; i < n; i++) absDiff.push(Math.abs(xs[i]! - xs[i - 1]!));
-    absDiff.sort((a, b) => a - b);
-    const mad = absDiff[Math.floor(absDiff.length / 2)] ?? 1;
-    const sigma = Math.max(0.8, mad * 1.4826);
-    const R = sigma * sigma; // ruido de medición
-    const qBase = (sigma * sigma) * 0.12;
-
-    let x = xs[0]!;
-    let P = R;
-    const out = new Array<number>(n);
-    out[0] = x;
-
-    for (let i = 1; i < n; i++) {
-      const z = xs[i]!;
-      const innov = z - x;
-      // Adaptativo: en el QRS la innovación crece → más confianza al dato.
-      const qScale = 1 + Math.min(25, (innov * innov) / Math.max(R, 1e-6));
-      const Q = qBase * qScale;
-
-      P = P + Q;
-      const K = P / (P + R);
-      x = x + K * innov;
-      P = (1 - K) * P;
-      out[i] = x;
-    }
-    return out;
-  };
-
-  const fwd = forwardPass(pts);
-  if (!opts?.smooth) return fwd;
-
-  const rev = forwardPass(pts.slice().reverse()).reverse();
-  const out = new Array<number>(pts.length);
-  for (let i = 0; i < pts.length; i++) {
-    out[i] = 0.5 * (fwd[i]! + rev[i]!);
+export function bandpassQrs(samples: number[], sampleRateHz?: number): number[] {
+  const fs = clampSampleRate(sampleRateHz);
+  const x = samples.map((v) => (Number.isFinite(v) ? v : 0));
+  if (x.length < 8) return x;
+  const sections: Biquad[] = [...zeroPhaseHighpass(fs, QRS_BAND.lowHz, 2)];
+  if (QRS_BAND.highHz / zeroPhaseCorrection(2) < (fs / 2) * 0.9) {
+    sections.push(...zeroPhaseLowpass(fs, QRS_BAND.highHz, 2));
   }
-  return out;
+  return zeroPhaseFilter(x, sections, Math.round(fs * 0.5));
 }
 
-export type PatientKalmanWaveOptions = {
-  sampleRateHz?: number;
-  /** Segundos finales del trazado (vivo / tira). */
-  windowSec?: number;
-  /** Si true, la entrada ya viene de preprocessEcgWave. */
-  alreadyPreprocessed?: boolean;
-  /** Ancla visual tipo papel (~512). */
-  paperBaseline?: number;
-};
-
-/**
- * Onda REAL para vista paciente: preprocess clínico + Kalman suave.
- * No inventa latidos; solo limpia ruido del lead de dedos.
- */
-export function preparePatientKalmanWave(
-  raw: number[],
-  options: PatientKalmanWaveOptions = {},
-): number[] {
-  const fs = options.sampleRateHz ?? DEFAULT_FS;
-  const finite = (raw ?? []).filter((n) => Number.isFinite(n));
-  if (finite.length === 0) return [];
-
-  let pts = options.alreadyPreprocessed
-    ? finite.slice()
-    : preprocessEcgWave(finite, { sampleRateHz: fs });
-
-  const windowSec = options.windowSec;
-  if (windowSec && windowSec > 0 && pts.length > fs * windowSec) {
-    pts = pts.slice(-Math.round(fs * windowSec));
-  }
-  if (pts.length < 8) return pts;
-
-  // Vivo: solo forward (menos lag). Final: ida+vuelta más limpio.
-  const smooth = !windowSec || windowSec >= 6;
-  const kal = kalmanFilterEcg(pts, { sampleRateHz: fs, smooth });
-
-  // Siempre anclar a baseline de papel para el canvas paciente.
-  const baseline = options.paperBaseline ?? 512;
-  const mean =
-    kal.reduce((a, b) => a + b, 0) / Math.max(1, kal.length);
-  return kal.map((v) => v - mean + baseline);
-}
-
-/** Energía RMS de una banda (aprox. DFT goertzel / tono puro). */
+/** Amplitud RMS de un tono (correlación con seno/coseno a `freqHz`). */
 export function toneRms(samples: number[], fs: number, freqHz: number): number {
   if (!samples.length) return 0;
   const w = (2 * Math.PI * freqHz) / fs;
@@ -438,6 +306,7 @@ export function toneRms(samples: number[], fs: number, freqHz: number): number {
     re += samples[i]! * Math.cos(w * i);
     im += samples[i]! * Math.sin(w * i);
   }
+  // |X(f)|/n = A/2 para un seno de amplitud A; su RMS es A/√2.
   const n = samples.length;
-  return Math.sqrt((re * re + im * im) / (n * n));
+  return (Math.SQRT2 * Math.sqrt(re * re + im * im)) / n;
 }

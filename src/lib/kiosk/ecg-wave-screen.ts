@@ -2,11 +2,18 @@
  * Cribado automático de onda ECG (MD100C_P / ChoiceMMed).
  * Ayuda no diagnóstica para el médico — no sustituye interpretación clínica.
  *
- * Detección R: Pan–Tompkins ligero (derivada → cuadrado → integración)
- * sobre señal ya preprocesada. FC = mediana de RR con rechazo de outliers.
+ * - Detección de QRS: Pan & Tompkins (1985) sobre la señal real limpia.
+ * - Calidad: correlación latido-plantilla (Orphanidou et al., 2015).
+ * - FC = mediana de RR con rechazo de outliers.
+ * Fuentes en docs/ecg-monitor-wave-generation.md.
  */
 
-import { preprocessEcgWave } from "./ecg-preprocess";
+import {
+  MD100C_SAMPLE_RATE_HZ,
+  bandpassQrs,
+  cleanEcgSignal,
+  type EcgWaveFormat,
+} from "./ecg-preprocess";
 
 export type EcgWaveQuality = "good" | "fair" | "poor";
 
@@ -26,18 +33,26 @@ export type EcgWaveScreenResult = {
   flags: EcgScreenFlag[];
   summaryEs: string;
   disclaimerEs: string;
+  /** Correlación media latido-plantilla, 0–1 (≥ 0.66 = aceptable). */
+  signalQualityIndex: number | null;
+  /** Fracción del trazado sin contacto (ADC saturado). */
+  leadOffFraction: number;
 };
 
 export const ECG_SCREEN_DISCLAIMER =
   "Cribado automático del trazado (lead de dedos). No es diagnóstico; el médico interpreta el caso.";
 
+const DEFAULT_SAMPLE_RATE_HZ = MD100C_SAMPLE_RATE_HZ;
+/** Menos de esto no alcanza ni para dos RR. */
+const MIN_SECONDS_FOR_SCREEN = 3;
+
 /**
- * Tras filtrar el constante ~34, la tasa útil del MD100C_P es ~60 Hz
- * (antes ~120 Hz con el canal de relleno).
+ * Umbral publicado de correlación media latido-plantilla para un ECG
+ * utilizable (Orphanidou et al., IEEE JBHI 2015).
  */
-const DEFAULT_SAMPLE_RATE_HZ = 60;
-/** ~1.5 s a 60 Hz; no exigir 360 pts (umbral viejo a 120 Hz). */
-const MIN_SAMPLES_FOR_SCREEN = 90;
+export const TEMPLATE_SQI_ACCEPTABLE = 0.66;
+/** Segundos recientes que mira el aviso de contacto en vivo. */
+const LIVE_ASSESS_SEC = 12;
 
 /**
  * Protocolos de cribado sobre la onda (adulto en reposo, lead de dedos).
@@ -71,8 +86,10 @@ export const ECG_SCREEN_THRESHOLDS = {
 export type AnalyzeEcgWaveOptions = {
   sampleRateHz?: number;
   oximeterHr?: number | null;
-  /** Si true, la entrada ya pasó por preprocessEcgWave (no refiltrar). */
+  /** Si true, la entrada ya pasó por cleanEcgSignal (no refiltrar). */
   alreadyPreprocessed?: boolean;
+  /** Formato de la señal cruda (solo si no viene preprocesada). */
+  format?: EcgWaveFormat;
 };
 
 function mean(xs: number[]): number {
@@ -103,164 +120,164 @@ function percentile(xs: number[], p: number): number {
   return s[idx]!;
 }
 
-/** Descarta ~1 s inicial (asentamiento IIR) si el buffer es largo. */
-function trimSettling(samples: number[], sampleRateHz: number): number[] {
-  if (samples.length < sampleRateHz * 3) return samples;
-  const drop = Math.round(sampleRateHz * 0.8);
-  return samples.slice(drop);
-}
-
 /**
- * Lead de dedos a menudo viene con QRS invertido.
- * Si las excursiones negativas dominan, volvemos la polaridad para buscar R.
+ * Detector de QRS de Pan & Tompkins (IEEE TBME 1985) sobre la señal limpia:
+ * banda 5–15 Hz → derivada de 5 puntos → cuadrado → integración de 150 ms →
+ * umbrales adaptativos señal/ruido, refractario de 200 ms, descarte de onda T
+ * (< 360 ms con menos de la mitad de pendiente) y búsqueda hacia atrás al
+ * pasar 1.66× el RR medio.
+ *
+ * Diferencias con el original (procesamos el registro completo, no en línea):
+ * los filtros son de fase cero, los niveles iniciales salen de todo el
+ * registro y cada pico aporta como máximo 3× el nivel de señal vigente, para
+ * que un golpe en las placas no ciegue al detector durante varios latidos.
+ *
+ * Devuelve los índices de los picos R, ordenados.
  */
-function orientForRPeaks(samples: number[]): number[] {
-  let pos = 0;
-  let neg = 0;
-  for (const v of samples) {
-    if (v > 0) pos = Math.max(pos, v);
-    else if (v < 0) neg = Math.max(neg, -v);
-  }
-  if (neg > pos * 1.15) return samples.map((v) => -v);
-  return samples;
-}
+export function detectQrs(clean: number[], sampleRateHz: number): number[] {
+  const fs = sampleRateHz;
+  const n = clean.length;
+  if (n < Math.round(fs * 1.5)) return [];
 
-/**
- * Pan–Tompkins ligero + polaridad automática (MD100C_P lead de dedos).
- * Fallback: máximos locales en |señal| si el detector energético encuentra poco.
- */
-function findPeaks(filteredIn: number[], sampleRateHz: number): number[] {
-  if (filteredIn.length < Math.max(40, Math.round(sampleRateHz * 0.6))) {
-    return [];
+  const bp = bandpassQrs(clean, fs);
+  // Sin contacto = sin señal: que el timbre del filtro no cuente como latido.
+  for (let i = 0; i < n; i++) if (!Number.isFinite(clean[i]!)) bp[i] = 0;
+
+  const deriv = new Array<number>(n).fill(0);
+  for (let i = 2; i < n - 2; i++) {
+    deriv[i] = (-bp[i - 2]! - 2 * bp[i - 1]! + 2 * bp[i + 1]! + bp[i + 2]!) / 8;
   }
 
-  const filtered = orientForRPeaks(filteredIn);
-  const n = filtered.length;
-  const minDist = Math.max(8, Math.round(sampleRateHz * 0.3)); // ~200 lpm máx
-
-  const deriv = new Array<number>(n);
-  deriv[0] = 0;
-  for (let i = 1; i < n; i++) {
-    deriv[i] = filtered[i]! - filtered[i - 1]!;
-  }
-  const squared = deriv.map((v) => v * v);
-
-  const integWin = Math.max(3, Math.round(sampleRateHz * 0.12));
-  const half = Math.floor(integWin / 2);
-  const integ = new Array<number>(n);
+  // Integración de ventana móvil de 150 ms (centrada) sobre la derivada².
+  const win = Math.max(3, Math.round(fs * 0.15));
+  const half = Math.floor(win / 2);
+  const prefix = new Array<number>(n + 1);
+  prefix[0] = 0;
+  for (let i = 0; i < n; i++) prefix[i + 1] = prefix[i]! + deriv[i]! * deriv[i]!;
+  const mwi = new Array<number>(n);
   for (let i = 0; i < n; i++) {
-    let s = 0;
-    let c = 0;
-    for (let j = i - half; j <= i + half; j++) {
-      if (j < 0 || j >= n) continue;
-      s += squared[j]!;
-      c += 1;
-    }
-    integ[i] = s / c;
+    const a = Math.max(0, i - half);
+    const b = Math.min(n, i + half + 1);
+    mwi[i] = (prefix[b]! - prefix[a]!) / (b - a);
   }
 
-  const positives = integ.filter((v) => v > 0);
-  if (positives.length < 8) return findPeaksFallback(filtered, sampleRateHz, minDist);
-
-  // Umbral más permisivo que diagnóstico: lead de dedos tiene SNR bajo.
-  const thr = Math.max(
-    percentile(positives, 85) * 0.4,
-    median(positives) * 1.6,
-  );
-
-  const candidates: { i: number; v: number }[] = [];
-  for (let i = 2; i < n - 2; i++) {
-    const v = integ[i]!;
-    if (v < thr) continue;
-    if (
-      v >= integ[i - 1]! &&
-      v >= integ[i + 1]! &&
-      v >= integ[i - 2]! &&
-      v >= integ[i + 2]!
-    ) {
-      candidates.push({ i, v });
-    }
-  }
-  candidates.sort((a, b) => b.v - a.v);
-
-  const chosen: number[] = [];
-  for (const c of candidates) {
-    if (chosen.every((p) => Math.abs(p - c.i) >= minDist)) {
-      chosen.push(c.i);
-    }
-  }
-  chosen.sort((a, b) => a - b);
-
-  const halfRefine = Math.max(2, Math.round(sampleRateHz * 0.05));
-  const origPos = filtered.filter((v) => v > 0);
-  const ampFloor =
-    origPos.length >= 8
-      ? Math.max(percentile(origPos, 80) * 0.25, median(origPos) * 0.7)
-      : 0;
-
-  const refined: number[] = [];
-  for (const idx of chosen) {
-    let bestI = idx;
-    let bestV = filtered[idx]!;
-    for (
-      let j = Math.max(0, idx - halfRefine);
-      j <= Math.min(n - 1, idx + halfRefine);
-      j++
-    ) {
-      if (filtered[j]! > bestV) {
-        bestV = filtered[j]!;
-        bestI = j;
-      }
-    }
-    if (bestV < ampFloor) continue;
-    if (refined.every((p) => Math.abs(p - bestI) >= minDist)) {
-      refined.push(bestI);
-    }
-  }
-
-  const expectedMin = Math.max(
-    3,
-    Math.floor((n / sampleRateHz) * 0.4),
-  );
-  if (refined.length < expectedMin) {
-    const fb = findPeaksFallback(filtered, sampleRateHz, minDist);
-    return fb.length > refined.length ? fb : refined.sort((a, b) => a - b);
-  }
-  return refined.sort((a, b) => a - b);
-}
-
-/** Máximos locales fuertes en la onda (tras orientar polaridad). */
-function findPeaksFallback(
-  oriented: number[],
-  sampleRateHz: number,
-  minDist: number,
-): number[] {
-  const n = oriented.length;
-  const pos = oriented.filter((v) => v > 0);
-  if (pos.length < 8) return [];
-  const floor = Math.max(
-    percentile(pos, 82) * 0.4,
-    median(pos) + 0.4 * std(pos),
-  );
+  // Máximos locales de la integral, uno por periodo refractario (200 ms).
+  const refractory = Math.round(fs * 0.2);
   const cands: { i: number; v: number }[] = [];
-  for (let i = 2; i < n - 2; i++) {
-    const v = oriented[i]!;
-    if (v < floor) continue;
-    if (
-      v >= oriented[i - 1]! &&
-      v >= oriented[i + 1]! &&
-      v >= oriented[i - 2]! &&
-      v >= oriented[i + 2]!
-    ) {
+  for (let i = 1; i < n - 1; i++) {
+    const v = mwi[i]!;
+    if (!(v > mwi[i - 1]! && v >= mwi[i + 1]!)) continue;
+    const prev = cands[cands.length - 1];
+    if (prev && i - prev.i < refractory) {
+      if (v > prev.v) cands[cands.length - 1] = { i, v };
+    } else {
       cands.push({ i, v });
     }
   }
-  cands.sort((a, b) => b.v - a.v);
-  const out: number[] = [];
-  for (const c of cands) {
-    if (out.every((p) => Math.abs(p - c.i) >= minDist)) out.push(c.i);
+  if (cands.length < 2) return [];
+
+  const slopeAt = (idx: number) => {
+    const reach = Math.round(fs * 0.075);
+    let best = 0;
+    for (let j = Math.max(0, idx - reach); j <= Math.min(n - 1, idx + reach); j++) {
+      const s = Math.abs(deriv[j]!);
+      if (s > best) best = s;
+    }
+    return best;
+  };
+
+  let signalLevel = percentile(
+    cands.map((c) => c.v),
+    80,
+  );
+  let noiseLevel = mean(mwi) / 2;
+  const threshold = () => noiseLevel + 0.25 * (signalLevel - noiseLevel);
+  const asSignal = (v: number, weight: number) => {
+    const capped = Math.min(v, 3 * signalLevel);
+    signalLevel = weight * capped + (1 - weight) * signalLevel;
+  };
+  const asNoise = (v: number) => {
+    noiseLevel = 0.125 * v + 0.875 * noiseLevel;
+  };
+
+  const tWaveLimit = Math.round(fs * 0.36);
+  const qrs: { i: number; slope: number }[] = [];
+  const recentRr: number[] = [];
+  const accept = (c: { i: number; v: number }, weight: number) => {
+    const last = qrs[qrs.length - 1];
+    if (last) {
+      recentRr.push(c.i - last.i);
+      if (recentRr.length > 8) recentRr.shift();
+    }
+    qrs.push({ i: c.i, slope: slopeAt(c.i) });
+    asSignal(c.v, weight);
+  };
+
+  for (let k = 0; k < cands.length; k++) {
+    const c = cands[k]!;
+    const last = qrs[qrs.length - 1];
+
+    // Búsqueda hacia atrás: se pasó 1.66× el RR medio sin latido. Se acepta
+    // el mayor pico descartado si supera el umbral bajo (la mitad); si no hay
+    // ninguno, los umbrales bajan a la mitad (regla de ritmo irregular).
+    const gapLimit = recentRr.length >= 2 ? 1.66 * mean(recentRr) : 2 * fs;
+    if (c.i - (last ? last.i : 0) > gapLimit) {
+      let best: { i: number; v: number } | null = null;
+      for (let j = k - 1; j >= 0; j--) {
+        const m = cands[j]!;
+        if (last && m.i <= last.i) break;
+        if (last && m.i - last.i < refractory) continue;
+        if (c.i - m.i < refractory) continue;
+        if (!best || m.v > best.v) best = m;
+      }
+      if (best && best.v > 0.5 * threshold()) accept(best, 0.25);
+      else signalLevel = Math.max(noiseLevel, signalLevel / 2);
+    }
+
+    const prevQrs = qrs[qrs.length - 1];
+    if (c.v >= threshold()) {
+      const isTWave =
+        prevQrs != null &&
+        c.i - prevQrs.i < tWaveLimit &&
+        slopeAt(c.i) < 0.5 * prevQrs.slope;
+      if (isTWave) asNoise(c.v);
+      else accept(c, 0.125);
+    } else {
+      asNoise(c.v);
+    }
   }
-  return out.sort((a, b) => a - b);
+  if (qrs.length === 0) return [];
+
+  // De la integral al pico R real: extremo de la señal limpia cerca del QRS,
+  // con la polaridad que domina (el lead de dedos puede salir invertido).
+  const reach = Math.round(fs * 0.08);
+  const value = (j: number) => (Number.isFinite(clean[j]!) ? clean[j]! : 0);
+  let upVotes = 0;
+  for (const q of qrs) {
+    const a = Math.max(0, q.i - reach);
+    const b = Math.min(n - 1, q.i + reach);
+    const local: number[] = [];
+    for (let j = a; j <= b; j++) local.push(value(j));
+    const base = median(local);
+    if (Math.max(...local) - base >= base - Math.min(...local)) upVotes += 1;
+  }
+  const sign = upVotes * 2 >= qrs.length ? 1 : -1;
+
+  const peaks: number[] = [];
+  for (const q of qrs) {
+    let bestJ = q.i;
+    let bestV = -Infinity;
+    for (let j = Math.max(0, q.i - reach); j <= Math.min(n - 1, q.i + reach); j++) {
+      const v = sign * value(j);
+      if (v > bestV) {
+        bestV = v;
+        bestJ = j;
+      }
+    }
+    const prev = peaks[peaks.length - 1];
+    if (prev == null || bestJ - prev >= refractory) peaks.push(bestJ);
+  }
+  return peaks;
 }
 
 /** RR fisiológicos (s) entre picos. */
@@ -278,6 +295,161 @@ function rrForHeartRate(rr: number[]): number[] {
   if (rr.length < 2) return rr;
   const med = median(rr);
   return rr.filter((x) => Math.abs(x - med) <= med * 0.4);
+}
+
+/**
+ * Índice de calidad por plantilla (Orphanidou et al., 2015): cada latido real
+ * (ventana de un RR mediano centrada en R) se correlaciona con el promedio de
+ * todos. Latidos parecidos entre sí → cerca de 1; ruido o movimiento → bajo.
+ * Solo mide calidad: la plantilla nunca se dibuja.
+ */
+export function beatTemplateSqi(
+  clean: number[],
+  peaks: number[],
+  sampleRateHz: number,
+): number | null {
+  if (peaks.length < 3) return null;
+  const gaps: number[] = [];
+  for (let i = 1; i < peaks.length; i++) gaps.push(peaks[i]! - peaks[i - 1]!);
+  const half = Math.floor(
+    Math.min(median(gaps), sampleRateHz * 1.5) / 2,
+  );
+  if (half < 4) return null;
+  const len = 2 * half + 1;
+
+  const beats: number[][] = [];
+  for (const p of peaks) {
+    if (p - half < 0 || p + half >= clean.length) continue;
+    const seg = clean.slice(p - half, p + half + 1);
+    if (seg.every((v) => Number.isFinite(v))) beats.push(seg);
+  }
+  if (beats.length < 3) return null;
+
+  const template = new Array<number>(len).fill(0);
+  for (const b of beats) for (let k = 0; k < len; k++) template[k]! += b[k]!;
+  for (let k = 0; k < len; k++) template[k]! /= beats.length;
+  const tMean = mean(template);
+  let tVar = 0;
+  for (let k = 0; k < len; k++) tVar += (template[k]! - tMean) ** 2;
+  if (!(tVar > 0)) return null;
+
+  let sum = 0;
+  for (const b of beats) {
+    const bMean = mean(b);
+    let cov = 0;
+    let bVar = 0;
+    for (let k = 0; k < len; k++) {
+      cov += (b[k]! - bMean) * (template[k]! - tMean);
+      bVar += (b[k]! - bMean) ** 2;
+    }
+    sum += bVar > 0 ? cov / Math.sqrt(bVar * tVar) : 0;
+  }
+  return sum / beats.length;
+}
+
+/**
+ * Reglas de factibilidad de Orphanidou et al. (2015) para un tramo:
+ * FC 40–180 lpm, ningún hueco RR > 3 s y RR máx/mín < 2.2.
+ */
+function rhythmIsFeasible(
+  peaks: number[],
+  sampleRateHz: number,
+  durationSec: number,
+): boolean {
+  if (peaks.length < 3 || durationSec <= 0) return false;
+  const bpm = (peaks.length / durationSec) * 60;
+  if (bpm < 40 || bpm > 180) return false;
+  let minRr = Infinity;
+  let maxRr = 0;
+  for (let i = 1; i < peaks.length; i++) {
+    const rr = (peaks[i]! - peaks[i - 1]!) / sampleRateHz;
+    if (rr < minRr) minRr = rr;
+    if (rr > maxRr) maxRr = rr;
+  }
+  return maxRr <= 3 && maxRr / minRr < 2.2;
+}
+
+export type EcgWindow = {
+  /** Índices [start, end) dentro del trazado. */
+  start: number;
+  end: number;
+  /** Correlación latido-plantilla del tramo (null si no se pudo medir). */
+  sqi: number | null;
+  /** Cumple las reglas de ritmo factible y no tiene tramos sin contacto. */
+  acceptable: boolean;
+};
+
+/** Ventana de evaluación de calidad (10 s, como Li 2008 / Orphanidou 2015). */
+const SQI_WINDOW_SEC = 10;
+
+/**
+ * Evalúa el trazado por ventanas deslizantes (paso 0.5 s). Cada ventana lleva
+ * su índice de plantilla y si es aceptable; `score` ordena de mejor a peor.
+ * Un trazado más corto que la ventana se evalúa entero.
+ */
+function scanEcgWindows(
+  clean: number[],
+  peaks: number[],
+  sampleRateHz: number,
+  windowSec = SQI_WINDOW_SEC,
+): (EcgWindow & { score: number })[] {
+  const fs = sampleRateHz;
+  const n = clean.length;
+  if (n === 0) return [];
+  const win = Math.min(n, Math.round(fs * windowSec));
+  const gapsBefore = new Array<number>(n + 1);
+  gapsBefore[0] = 0;
+  for (let i = 0; i < n; i++) {
+    gapsBefore[i + 1] = gapsBefore[i]! + (Number.isFinite(clean[i]!) ? 0 : 1);
+  }
+
+  const step = Math.max(1, Math.round(fs * 0.5));
+  const out: (EcgWindow & { score: number })[] = [];
+  for (let start = 0; start + win <= n; start += step) {
+    const end = start + win;
+    const gapFrac = (gapsBefore[end]! - gapsBefore[start]!) / win;
+    const inWin = peaks.filter((p) => p >= start && p < end);
+    const sqi = beatTemplateSqi(
+      clean.slice(start, end),
+      inWin.map((p) => p - start),
+      fs,
+    );
+    const feasible = gapFrac === 0 && rhythmIsFeasible(inWin, fs, win / fs);
+    out.push({
+      start,
+      end,
+      sqi,
+      acceptable: feasible && (sqi ?? 0) >= TEMPLATE_SQI_ACCEPTABLE,
+      score: (feasible ? 10 : 0) + (sqi ?? 0) - 5 * gapFrac,
+    });
+  }
+  return out;
+}
+
+/**
+ * Elige el tramo de `windowSec` con mejor calidad del trazado real para
+ * enseñarlo como tira. No modifica la señal: solo decide qué pedazo mostrar.
+ */
+export function selectBestEcgWindow(
+  clean: number[],
+  sampleRateHz: number,
+  windowSec = SQI_WINDOW_SEC,
+): EcgWindow {
+  const windows = scanEcgWindows(
+    clean,
+    detectQrs(clean, sampleRateHz),
+    sampleRateHz,
+    windowSec,
+  );
+  let best = windows[0];
+  if (!best) return { start: 0, end: clean.length, sqi: null, acceptable: false };
+  for (const w of windows) if (w.score >= best.score) best = w;
+  return {
+    start: best.start,
+    end: best.end,
+    sqi: best.sqi,
+    acceptable: best.acceptable,
+  };
 }
 
 /** Heurística de irregularidad / FA sobre una serie de RR (segundos). */
@@ -314,36 +486,43 @@ export function assessRrIrregularity(
   return { irregular, possibleAf, cv, rmssdNorm };
 }
 
+/** Une las ventanas aceptables solapadas en tramos [start, end). */
+function mergeAcceptable(windows: EcgWindow[]): { start: number; end: number }[] {
+  const out: { start: number; end: number }[] = [];
+  for (const w of windows) {
+    if (!w.acceptable) continue;
+    const last = out[out.length - 1];
+    if (last && w.start <= last.end) last.end = Math.max(last.end, w.end);
+    else out.push({ start: w.start, end: w.end });
+  }
+  return out;
+}
+
 function assessQuality(
   samples: number[],
   peaks: number[],
   sampleRateHz: number,
   rrClean: number[],
+  reliableSec: number,
 ): EcgWaveQuality {
   const durationSec = samples.length / sampleRateHz;
-  if (samples.length < MIN_SAMPLES_FOR_SCREEN || durationSec < 1.2) return "poor";
+  const finite = samples.filter((v) => Number.isFinite(v));
+  if (durationSec < MIN_SECONDS_FOR_SCREEN || finite.length < 8) return "poor";
 
-  const span = Math.max(...samples) - Math.min(...samples);
-  const s = std(samples);
-  // Señal AC-coupled: umbrales relativos al span, no a enteros 8-bit.
-  if (span < 4 || s < 0.8) return "poor";
-
-  const absVals = samples.map((v) => Math.abs(v));
-  const p99 = percentile(absVals, 99);
-  if (p99 > 0) {
-    const nearClip = absVals.filter((v) => v >= p99 * 0.98).length;
-    if (nearClip / samples.length > 0.12) return "poor";
-  }
+  // Señal centrada en 0: casi plana = no hay ECG.
+  const span = Math.max(...finite) - Math.min(...finite);
+  if (span < 4 || std(finite) < 0.8) return "poor";
 
   // Lead de dedos: aceptar menos latidos que un ECG diagnóstico.
   const expectedMinPeaks = Math.max(2, Math.floor(durationSec * 0.35));
   if (peaks.length < expectedMinPeaks) return "poor";
   if (rrClean.length < 2) return "poor";
 
-  const expectedNominal = durationSec * (72 / 60);
-  if (peaks.length < expectedNominal * 0.25 || rrClean.length < 3) return "fair";
-  if (s < 1.5) return "fair";
-  return "good";
+  if (rrClean.length < 3) return "fair";
+  // Buena = al menos 20 s confiables (o la mitad, si el trazado es corto).
+  return reliableSec >= Math.min(20, durationSec / 2) && reliableSec > 0
+    ? "good"
+    : "fair";
 }
 
 function flagLabel(flag: EcgScreenFlag): string {
@@ -361,7 +540,7 @@ function flagLabel(flag: EcgScreenFlag): string {
     case "hr_mismatch":
       return "FC trazado ≠ pulso oxímetro";
     case "low_confidence":
-      return "FC con poca confianza (pocos latidos)";
+      return "FC con poca confianza (movimiento o pocos latidos)";
   }
 }
 
@@ -370,19 +549,20 @@ export function analyzeEcgWave(
   options: AnalyzeEcgWaveOptions = {},
 ): EcgWaveScreenResult {
   const sampleRateHz = options.sampleRateHz ?? DEFAULT_SAMPLE_RATE_HZ;
-  const finite = (samplesInput ?? []).filter((n) => Number.isFinite(n));
   const disclaimerEs = ECG_SCREEN_DISCLAIMER;
 
-  const preprocessed = options.alreadyPreprocessed
-    ? finite
-    : preprocessEcgWave(finite, {
-        sampleRateHz,
-        alreadyStripped: false,
-      });
+  // Ya limpia: los NaN (sin contacto) se conservan para no correr el tiempo.
+  const samples = options.alreadyPreprocessed
+    ? (samplesInput ?? []).map((v) => (Number.isFinite(v) ? v : Number.NaN))
+    : cleanEcgSignal(samplesInput, { sampleRateHz, format: options.format });
 
-  const samples = trimSettling(preprocessed, sampleRateHz);
+  const gapCount = samples.reduce(
+    (acc, v) => acc + (Number.isFinite(v) ? 0 : 1),
+    0,
+  );
+  const leadOffFraction = samples.length ? gapCount / samples.length : 0;
 
-  if (samples.length < MIN_SAMPLES_FOR_SCREEN) {
+  if (samples.length < sampleRateHz * MIN_SECONDS_FOR_SCREEN) {
     return {
       quality: "poor",
       estimatedHr: null,
@@ -390,16 +570,59 @@ export function analyzeEcgWave(
       flags: ["poor_signal"],
       summaryEs: "Trazado insuficiente para cribado — repetir medición",
       disclaimerEs,
+      signalQualityIndex: null,
+      leadOffFraction,
     };
   }
 
-  const peaks = findPeaks(samples, sampleRateHz);
-  const rrAll = rrFromPeaks(peaks, sampleRateHz);
-  const rrHr = rrForHeartRate(rrAll);
-  const quality = assessQuality(samples, peaks, sampleRateHz, rrHr);
+  if (leadOffFraction > 0.5) {
+    return {
+      quality: "poor",
+      estimatedHr: null,
+      peakCount: 0,
+      flags: ["poor_signal"],
+      summaryEs:
+        "Señal insuficiente — los dedos estuvieron fuera de las placas la mayor parte del tiempo. Repita con dedos firmes ~1.5 min",
+      disclaimerEs,
+      signalQualityIndex: null,
+      leadOffFraction,
+    };
+  }
 
+  const peaks = detectQrs(samples, sampleRateHz);
+
+  // Tramos confiables = unión de ventanas de 10 s aceptables. Si los hay, la
+  // FC y el ritmo salen solo de ahí: el movimiento en el resto no cuenta.
+  const windows = scanEcgWindows(samples, peaks, sampleRateHz);
+  const reliable = mergeAcceptable(windows);
+  const reliableSec =
+    reliable.reduce((acc, s) => acc + (s.end - s.start), 0) / sampleRateHz;
+  const trusted = reliable.length > 0;
+  let bestWindow = windows[0];
+  for (const w of windows) if (bestWindow && w.score >= bestWindow.score) bestWindow = w;
+  const signalQualityIndex = bestWindow?.sqi ?? null;
+
+  const rrAll = trusted
+    ? reliable.flatMap((s) =>
+        rrFromPeaks(
+          peaks.filter((p) => p >= s.start && p < s.end),
+          sampleRateHz,
+        ),
+      )
+    : rrFromPeaks(peaks, sampleRateHz);
+  const rrHr = rrForHeartRate(rrAll);
+  const quality = assessQuality(
+    samples,
+    peaks,
+    sampleRateHz,
+    rrHr,
+    reliableSec,
+  );
+
+  // FC solo de tramos confiables. Con puro movimiento el detector cuenta
+  // artefactos: mejor no dar número que dar una «taquicardia» del ruido.
   let estimatedHr: number | null = null;
-  if (rrHr.length >= 2) {
+  if (trusted && rrHr.length >= 2) {
     const medRr = median(rrHr);
     if (medRr > 0.28 && medRr < 2.0) {
       estimatedHr = Math.round(60 / medRr);
@@ -420,21 +643,19 @@ export function analyzeEcgWave(
       flags: ["poor_signal"],
       summaryEs: `Señal insuficiente — ${why}. Repita con dedos firmes ~1.5 min`,
       disclaimerEs,
+      signalQualityIndex,
+      leadOffFraction,
     };
   }
 
   const flags: EcgScreenFlag[] = [];
   const T = ECG_SCREEN_THRESHOLDS;
-  // Si hay FC pero la calidad era pobre, no bloquear con poor_signal: avisar confianza.
-  if (
-    estimatedHr != null &&
-    (quality === "poor" || rrHr.length < T.minRrForConfidentHr)
-  ) {
+  // Hay latidos pero ningún tramo confiable (o muy pocos RR): se avisa la
+  // poca confianza en vez de bloquear con poor_signal.
+  if (!trusted || quality === "poor" || rrHr.length < T.minRrForConfidentHr) {
     flags.push("low_confidence");
   }
 
-  // Ritmo / FA sobre RR limpios (misma base que la FC). rrAll crudo mete
-  // outliers por picos falsos del dedo y dispara FA con FC “normal”.
   if (rrHr.length >= 3 && estimatedHr != null) {
     if (estimatedHr < T.bradycardiaBpm) flags.push("bradycardia");
     if (estimatedHr > T.tachycardiaBpm) flags.push("tachycardia");
@@ -477,15 +698,23 @@ export function analyzeEcgWave(
   const parts: string[] = [];
   if (estimatedHr != null) {
     parts.push(`Cribado: FC estimada ~${estimatedHr} lpm`);
+    parts.push(`${peaks.length} latidos · ~${durationSec} s`);
   } else {
-    parts.push("Cribado: sin FC fiable");
+    // Sin tramo confiable el conteo de «latidos» incluiría artefactos.
+    parts.push("Cribado: trazado con movimiento, sin FC confiable");
+    parts.push(`~${durationSec} s`);
   }
-  parts.push(`${peaks.length} latidos · ~${durationSec} s`);
-  if (flags.length) {
-    parts.push(flags.map(flagLabel).join("; "));
-  } else {
+  // Sin FC, «poca confianza» ya quedó dicho arriba.
+  const spoken = flags.filter(
+    (f) => !(f === "low_confidence" && estimatedHr == null),
+  );
+  if (spoken.length) {
+    parts.push(spoken.map(flagLabel).join("; "));
+  } else if (estimatedHr != null) {
     parts.push(
-      quality === "good" ? "ritmo aparente regular" : "calidad aceptable",
+      quality === "good"
+        ? "ritmo aparente regular"
+        : "trazado con ruido de movimiento",
     );
   }
 
@@ -499,6 +728,8 @@ export function analyzeEcgWave(
     flags,
     summaryEs: parts.join(" · "),
     disclaimerEs,
+    signalQualityIndex,
+    leadOffFraction,
   };
 }
 
@@ -528,12 +759,24 @@ export function assessLiveEcgContact(
   samples: number[] | undefined | null,
   options: AnalyzeEcgWaveOptions = {},
 ): { quality: EcgWaveQuality; message: string; peakCount: number } {
-  const pts = (samples ?? []).filter((n) => Number.isFinite(n));
-  if (pts.length < 40) {
+  const fs = options.sampleRateHz ?? DEFAULT_SAMPLE_RATE_HZ;
+  // Solo lo reciente: el aviso debe reaccionar a lo que el paciente hace
+  // ahora, no a un movimiento de hace 20 s.
+  const pts = (samples ?? []).slice(-Math.round(fs * LIVE_ASSESS_SEC));
+  if (pts.length < fs * 0.5) {
     return {
       quality: "poor",
       peakCount: 0,
       message: "Esperando señal… mantenga los dedos en las placas",
+    };
+  }
+  // Último medio segundo saturado = dedos fuera ahora mismo.
+  const recent = pts.slice(-Math.round(fs * 0.5));
+  if (recent.every((v) => !Number.isFinite(v))) {
+    return {
+      quality: "poor",
+      peakCount: 0,
+      message: "Sin contacto — ponga los dedos firmes en las placas",
     };
   }
   const r = analyzeEcgWave(pts, {
@@ -542,29 +785,23 @@ export function assessLiveEcgContact(
   });
   const hrTip =
     r.estimatedHr != null ? ` · FC est. ~${r.estimatedHr} lpm` : "";
-  const beatTip =
-    r.peakCount > 0 ? ` · ${r.peakCount} lat.` : "";
-  if (r.quality === "poor" || pts.length < MIN_SAMPLES_FOR_SCREEN) {
+  if (r.quality === "poor") {
     const tip =
       r.peakCount < 2
-        ? "poco contacto o mucho ruido — recoloque dedos"
-        : "pocos latidos aún — mantenga presión firme";
-    return {
-      quality: "poor",
-      peakCount: r.peakCount,
-      message: `${tip}${beatTip}${hrTip}`,
-    };
+        ? "Poco contacto o mucho movimiento — recoloque los dedos y no se mueva"
+        : "Pocos latidos aún — mantenga los dedos firmes";
+    return { quality: "poor", peakCount: r.peakCount, message: `${tip}${hrTip}` };
   }
   if (r.quality === "fair") {
     return {
       quality: "fair",
       peakCount: r.peakCount,
-      message: `Señal aceptable — complete 1.5 min o toque Ya terminó${beatTip}${hrTip}`,
+      message: `Hay ruido de movimiento — relaje las manos y no hable${hrTip}`,
     };
   }
   return {
     quality: "good",
     peakCount: r.peakCount,
-    message: `Buena señal — complete 1.5 min o toque Ya terminó${beatTip}${hrTip}`,
+    message: `Buena señal — siga así hasta terminar${hrTip}`,
   };
 }

@@ -1,95 +1,88 @@
-# Generación y visualización de ondas ECG en monitores cardíacos
+# ECG del kiosko: de la señal cruda del MD100C_P al trazo en pantalla
 
 Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 Última actualización: 2026-12-01.
 
-## 1. Qué hacen realmente los monitores (no inventan latidos)
+## 0. Política
 
-Los monitores de signos vitales (Philips IntelliVue, GE, Dräger, Siemens, etc.) **no regeneran** una onda P–QRS–T sintética a partir del pulso. En pantalla muestran la **señal eléctrica real** tras:
+**La onda que ve el paciente es la señal que midió el sensor**, limpiada solo con filtros lineales de fase cero como los de un monitor de paciente. No se sintetizan latidos, no se dibujan plantillas P–QRS–T y no se «interpreta» el trazo como sinusal. Si la medición sale con movimiento, se ve con movimiento y el kiosko lo dice.
 
-1. Digitalización (típic. 250–500 Hz en equipos clínicos; el MD100C_P vía BLE queda ~60 Hz útiles tras quitar el canal ~34).
-2. **Filtro pasa-banda** según modo (AHA / fabricantes):
-   - **Diagnóstico:** ~0.05–150 Hz (adultos) — máxima fidelidad, ST fiable.
-   - **Monitorización:** ~0.5–40 Hz — menos deriva y algo menos de EMG.
-   - **Filter / ESU / muscle:** ~0.5–16…20 Hz — más limpia, pierde detalle fino del QRS.
-3. **Notch** 50/60 Hz (red eléctrica).
-4. Escala de amplitud y barrido temporal (p. ej. 25 mm/s).
+La única onda generada es la del enlace «Simular lectura (modo demo)», que existe en todos los pasos de signos vitales para probar el flujo sin aparato. En pantalla va rotulada «DEMO · onda simulada (no es del paciente)».
 
-Fuentes: Philips 12-Lead Monitoring (modos Diagnostic / Monitoring / Filter); revisión “How trustworthy are ECG monitors? The filter selection dilemma” (AHA 0.05–150 Hz diagnóstico; monitor 0.5–40 Hz; ESU ~0.5–20 Hz).
+## 1. Qué entrega el aparato (protocolo BLE verificado)
 
-**Implicación para el kiosko:** si la captura BLE del lead de dedos es ruidosa o el LP es demasiado cerrado, la “señal filtrada” se ve como undulación sin PQRST. Eso **no** se arregla solo con más suavizado: o se mejora el SNR de la señal real, o la **vista educativa** debe usar un modelo morfologico PQRST (ver §2) anclado a los R reales.
+Verificado reproduciendo las 10 capturas del 2026-12-01 guardadas en `tools/ecg-bridge/captures/`: todas las tramas pasan el checksum (0 errores, 0 tramas huérfanas).
 
-## 2. Cómo se *generan* ondas realistas (síntesis / simulación)
+- Cada trama de onda viaja en dos notificaciones de 20 bytes, ~11.4 tramas por segundo:
+  - **H**: `55 AA 22 22 00` + 15 bytes de muestras.
+  - **D**: 18 bytes de muestras + 1 byte de estado + 1 byte de checksum.
+- Checksum = suma de los bytes de la trama (del índice 2 al penúltimo) módulo 256.
+- Las muestras van **empaquetadas a 12 bits, dos por cada 3 bytes**:
+  `A = (b0 << 4) | (b1 >> 4)`, `B = ((b1 & 0x0F) << 8) | b2`.
+- 22 muestras por trama → **250 Hz** (medido: 250.1 Hz; la ficha de la familia MD100 dice 250 Hz y banda 0.5–75 Hz).
+- Rieles del ADC con los dedos fuera de las placas: 728 y 3368.
+- Sin contacto el aparato avisa (`55 AA 24 02 00 01 01 28`) y **deja de transmitir**; al volver avisa (`55 AA 24 02 00 00 01 27`) y reanuda.
+- El byte de estado parece ser la FC que calcula el propio aparato (70 lpm cuando el RR visible es 0.85 s). Se guarda en la captura como referencia; el kiosko no lo usa.
 
-Cuando se necesita una onda con morfología PQRST creíble (entrenamiento, demo, vista paciente educativa), el estándar de investigación es **ECGSYN** (PhysioNet) / modelo dinámico de McSharry, Clifford & Tarassenko (IEEE TBME 2003):
+### El error que había
 
-### 2.1 Modelo de McSharry / ECGSYN
+El decodificador anterior tomaba un byte de cada tres. Eso equivale a quedarse con los 8 bits altos de **una de cada dos muestras**: se tiraba la mitad de las muestras y 4 de los 12 bits de resolución, y además se reportaba una tasa de muestreo equivocada (~125 Hz, y antes ~60 Hz). Con eso el QRS —que dura unos 80–100 ms— quedaba mal muestreado y cualquier filtro posterior trabajaba con las frecuencias corridas.
 
-Tres EDO acopladas `(x, y, z)`. `(x, y)` giran en un ciclo límite; `z` es el voltaje ECG. Cada evento P, Q, R, S, T es un **atractor/repulsor gaussiano** en ángulo `θ_i`:
+## 2. Cómo limpian la señal los monitores (lo investigado)
 
-\[
-\dot z = -\sum_{i \in \{P,Q,R,S,T\}} a_i \Delta\theta_i \exp\left(-\frac{\Delta\theta_i^2}{2 b_i^2}\right) - (z - z_{\mathrm{base}})
-\]
+| Fuente | Qué establece |
+|---|---|
+| AHA/ACCF/HRS 2007, Kligfield et al., *Circulation* — [doi:10.1161/CIRCULATIONAHA.106.180200](https://www.ahajournals.org/doi/10.1161/circulationaha.106.180200) | Corte bajo de 0.05 Hz para filtros convencionales; puede subirse hasta **0.67 Hz** si el filtro es digital lineal **sin distorsión de fase** (pasada ida y vuelta). Corte alto ≥150 Hz para ECG diagnóstico. |
+| IEC 60601-2-27 (monitores de ECG); resumen en [MEDTEQ, *ECG filters*](https://www.medteq.net/article/2017/4/1/ecg-filters) | Respuesta en frecuencia de monitorización 0.67–40 Hz. |
+| Manuales de monitores de paciente (EDAN iM20, Mindray serie N) | Modos de filtro: «Diagnóstico» 0.05–150 Hz, «Monitor» 0.5–40 Hz, «Cirugía» 1–20 Hz, más filtro de red de 50/60 Hz. |
+| NeuroKit2, `ecg_clean` — [documentación](https://neuropsychology.github.io/NeuroKit/functions/ecg.html) | Referencia de software abierto: pasa-altas Butterworth 0.5 Hz + filtro de red; variante BioSPPy FIR 0.67–45 Hz. Todas de fase cero (`filtfilt`). |
+| Pan & Tompkins 1985, *IEEE TBME* — [PDF](https://people.ece.cornell.edu/land/courses/ece5030/labs/s2014/Pan_Tompkins.pdf) | Detección de QRS en tiempo real: pasa-banda 5–15 Hz, derivada, cuadrado, integración en ventana de 150 ms, umbrales adaptativos de señal y ruido, refractario de 200 ms, descarte de onda T y búsqueda hacia atrás. |
+| Orphanidou et al. 2015, *IEEE JBHI* | Índice de calidad para ECG de wearables: reglas de factibilidad (FC 40–180, ningún hueco RR > 3 s, RR máx/mín < 2.2) y correlación media de cada latido con la plantilla del tramo ≥ 0.66. |
+| Li, Mark & Clifford 2008 — [PMC2259026](https://pmc.ncbi.nlm.nih.gov/articles/PMC2259026/) | Índices de calidad de señal por ventanas de 10 s (kSQI, bSQI). |
+| Comparación de métodos de línea base — [PMC5361052](https://pmc.ncbi.nlm.nih.gov/articles/PMC5361052/) | Pasa-altas de fase cero frente a mediana en dos etapas (200 + 600 ms) y otros. |
+| ChoiceMMed MD100 — [ficha](https://www.pulseoximeter.org/md100e.html) | 250 Hz, 0.5–75 Hz; advierte que piel seca y movimiento degradan la señal. |
 
-Parámetros por defecto (orden P Q R S T), PhysioNet `ecgsyn.m`:
+Conclusión de la literatura: un monitor **no reconstruye** la onda. Digitaliza, quita deriva de línea base, quita la red eléctrica, limita el ruido muscular y dibuja. La forma P–QRS–T aparece sola cuando la señal es buena.
 
-| | P | Q | R | S | T |
-|---|---|---|---|---|---|
-| `ti` (grados) | −70 | −15 | 0 | 15 | 100 |
-| `ai` (amplitud) | 1.2 | −5 | 30 | −7.5 | 0.75 |
-| `bi` (ancho) | 0.25 | 0.1 | 0.1 | 0.1 | 0.4 |
+## 3. Tubería del kiosko
 
-- `ti`: timing angular del evento en el ciclo cardíaco.
-- `ai`: fuerza (signo = polaridad; R grande positivo, Q/S negativos).
-- `bi`: anchura gaussiana (P y T más anchos; QRS estrecho).
+### 3.1 Bridge (`tools/ecg-bridge/server.py`)
 
-En tiempo discreto (implementación kiosko), para un latido con R en tiempo `t_R` y periodo RR `T`:
+Arma cada trama H+D, valida el checksum (trama mala = se descarta entera), desempaqueta a 12 bits y entrega **cuentas crudas del ADC a 250 Hz** con `waveFormat: "adc12"`. No filtra nada. Si faltan muestras respecto al reloj (pausa por falta de contacto), rellena ese tiempo con ceros para no encoger el eje de tiempo; el kiosko los trata como «sin contacto».
 
-\[
-z(t) = \sum_i a_i \cdot \underbrace{\exp\left(-\frac{(t - t_i)^2}{2 \sigma_i^2}\right)}_{\text{lóbulo gaussiano}}
-\]
+### 3.2 Limpieza (`src/lib/kiosk/ecg-preprocess.ts` → `cleanEcgSignal`)
 
-con `t_i = t_R + f_i · T` (fracciones de RR tipo ECGSYN) y `σ_i` en **segundos** dimensionados para ~40–100 Hz.
+1. **Sin contacto**: muestras en los rieles del ADC (± 0.25 s de recuperación del amplificador) se marcan y salen como hueco (`NaN`). No se rellenan con nada.
+2. **Pasa-altas 0.67 Hz**, Butterworth orden 2, fase cero → quita la deriva de línea base sin deformar el ST (AHA 2007).
+3. **Notch 60 Hz** (Q = 30), fase cero → red eléctrica.
+4. **Pasa-bajas 40 Hz**, Butterworth orden 4, fase cero → ruido muscular (banda de monitor IEC 60601-2-27).
 
-**Trampa a ~60 Hz:** usar `bi` de `ecgsyn.m` sin reescalar produce σ ≪ 1 muestra → spikes de 1 px (“onda culera”). El kiosko fuerza σ mínima ≈ 1.25 muestras y anchos P/QRS/T legibles; además **ignora** `sampleRateHz` del bridge si sale de 25–160 (p. ej. basura 7.5 Hz por dead-time).
+Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que `scipy.signal.sosfiltfilt`). La frecuencia de diseño se corrige para que el −3 dB del conjunto quede en el corte nominal. La implementación se comparó contra SciPy sobre las capturas reales: diferencia RMS de 0.03–0.25 cuentas frente a señales de 74–219 cuentas RMS.
 
-Fuentes: [PhysioNet ECGSYN](https://physionet.org/content/ecgsyn/1.0.0/); McSharry et al., *A dynamical model for generating synthetic electrocardiogram signals*, IEEE TBME 50(3), 2003.
+### 3.3 Latidos y calidad (`src/lib/kiosk/ecg-wave-screen.ts`)
 
-### 2.2 Alternativa simple (suma de lóbulos)
+- `detectQrs`: Pan–Tompkins completo sobre la banda 5–15 Hz; el pico R se ubica después en la señal limpia (± 80 ms), con polaridad por mayoría (los dedos pueden ir al revés).
+- `scanEcgWindows` / `selectBestEcgWindow`: ventanas de 10 s cada 0.5 s; una ventana es **aceptable** si cumple las reglas de factibilidad de Orphanidou, no tiene huecos y su correlación latido-plantilla es ≥ 0.66.
+- `analyzeEcgWave`: la FC y las banderas de ritmo salen **solo de los tramos aceptables**. Si no hay ninguno, no se da FC (`low_confidence`, «trazado con movimiento, sin FC confiable»): con puro artefacto el detector contaría sacudidas como latidos y saldría una «taquicardia» falsa.
 
-Sin integrar EDO: un latido = suma de **5 gaussianas** (o senos al cuadrado) P,Q,R,S,T con amplitudes y anchos relativos a la tabla ECGSYN. Suficiente para UI educativa a ~60 Hz.
+### 3.4 Pantalla
 
-## 3. Lead de dedos (MD100C / finger ECG)
+- **En vivo**: últimos 4 s de la señal limpia, con medio segundo de retraso (un filtro de fase cero necesita ver algo de señal posterior; el último medio segundo aún no está asentado). Cuadrícula de tiempo real: 0.04 s y 0.2 s, como papel a 25 mm/s.
+- **Al terminar**: el mejor tramo de 10 s (`selectEcgStrip`), que es un recorte literal de la señal limpia.
+- `EcgWaveform` dibuja las muestras tal cual; si hay más muestras que pixeles conserva el mínimo y el máximo de cada columna para no perder el pico R.
 
-- Canal diferencial tipo “Lead I aproximado”; morfología y polaridad pueden invertirse según mano/dedos.
-- Bibliografía de biometría ECG en dedos: FIR 0.5–30 Hz + detección R tipo Engelse–Zeelenberg (derivada + lóbulo negativo), luego Q/S/P/T en ventanas locales.
-- El MD100 de mano documenta grabaciones ~30 s y visualización de onda; el bridge MaindHealth decodifica tramas ChoiceMMed y elimina el constante ~34.
+## 4. Lo que se probó sobre las capturas reales y se descartó
 
-Fuentes: Lourenço et al. finger ECG biometrics; documentación ChoiceMMed MD100; bridge `tools/ecg-bridge/server.py`.
+| Método | Resultado |
+|---|---|
+| Umbralizado wavelet (SWT sym4, 5 niveles, umbral universal) | Con SNR bajo borra el QRS y deja una ondulación suave. Descartado. |
+| Bandas más cerradas (1–20 Hz «cirugía», 2–18 Hz) | No quitan el artefacto de movimiento (está en la misma banda que el ECG) y redondean el QRS. Descartado. |
+| Mediana en dos etapas para la línea base | Resultado parecido al pasa-altas, pero no lineal. Se dejó el pasa-altas. |
+| Curtosis (kSQI) para elegir el mejor tramo | Un solo artefacto grande da curtosis alta. Se usa la correlación con plantilla. |
+| Filtro de Kalman, promedio de latidos como «vista paciente», plantillas ECGSYN | Eran reconstrucciones, no la medición. Eliminados del código. |
 
-## 4. Política MaindHealth (aplicación)
+## 5. Límite físico (lo que el software no arregla)
 
-| Capa | Qué usa | Por qué |
-|------|---------|---------|
-| **Cribado** (`analyzeEcgWave`) | Señal **real** preprocesada (strip + IIR) | No diagnóstico; FC/flags sobre datos del sensor |
-| **Vista paciente** (`interpretAsSinusRhythmWave`) | 1) Kalman + R reales → 2) **ensemble average** de latidos si parece sinusal → 3) si no, **ECGSYN** anclado a R/RR reales | El lead de dedos crudo/Kalman rara vez muestra PQRST legible; la interpretación reconstruye ritmo sinusal a partir de la medición |
-| **Filtro de monitor** | HP ~0.5 Hz, LP ~18–40 Hz, notch 60 Hz, Kalman adaptativo | Limpieza previa a detección R / cribado |
+Con las manos quietas, el trazo limpio muestra QRS reales y regulares, y la FC estimada coincide con la del propio aparato (72 vs 70 lpm, 69 vs 69 lpm en las capturas del 2026-12-01). Cuando hay movimiento o temblor, el artefacto ocupa la misma banda que el ECG (0.67–10 Hz) y ningún filtro legítimo lo separa. La mejora ahí es de contacto: dedos firmes, manos apoyadas, sin hablar. Por eso el kiosko avisa en vivo, muestra el mejor tramo y no inventa una FC cuando ningún tramo es confiable.
 
-**No** presentar la vista interpretada como ECG diagnóstico de 12 derivaciones. Etiqueta UI: “interpretación sinusal”.
-
-## 5. Checklist de implementación
-
-1. Generador de un latido: 5 gaussianas con ratios `ai`/`bi` ECGSYN.
-2. `buildSinusRhythmWave`: pacing regular a FC dada.
-3. `buildDisplaySinusFromSamples`: un latido por cada R detectado en la onda real (amplitud RR reales).
-4. Cribado sigue en onda real (sin sustituir por el template).
-5. Tests: span QRS alto, FC ~72, irregularidad visible si RR reales irregulares.
-
-## 6. Referencias
-
-1. PhysioNet ECGSYN — https://physionet.org/content/ecgsyn/1.0.0/
-2. McSharry PE, Clifford GD, Tarassenko L, Smith LA. IEEE Trans Biomed Eng. 2003.
-3. Philips IntelliVue — filter modes Diagnostic / Monitoring / Filter.
-4. “How trustworthy are ECG monitors? The filter selection dilemma” — AHA bandwidth guidance.
-5. Lourenço A. et al. — finger-based ECG biometrics / segmentation.
-6. AHA recommendations for diagnostic ECG bandwidth (0.05–150 Hz adults).
+El lead de dedos equivale aproximadamente a una derivación I. No es un ECG de 12 derivaciones ni un diagnóstico; la FC oficial sigue siendo la del oxímetro.

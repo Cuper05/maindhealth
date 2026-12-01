@@ -14,7 +14,13 @@ const FLAG_LABEL: Record<EcgScreenFlag, string> = {
   irregular: "Ritmo irregular",
   possible_af: "Sospecha irregularidad tipo FA",
   hr_mismatch: "FC trazado ≠ oxímetro",
-  low_confidence: "FC con poca confianza",
+  low_confidence: "Trazado con movimiento · FC del ECG no confiable",
+};
+
+const QUALITY_LABEL: Record<EcgWaveQuality, string> = {
+  good: "Señal limpia",
+  fair: "Señal con ruido de movimiento",
+  poor: "Señal insuficiente",
 };
 
 function qualityTone(q?: string | null) {
@@ -35,14 +41,14 @@ export function EcgScreenChips({
   flagsCsv,
   estimatedHr,
   compact = false,
-  patientViewActive = false,
+  demo = false,
 }: {
   quality?: string | null;
   flagsCsv?: string | null;
   estimatedHr?: string | null;
   compact?: boolean;
-  /** Vista paciente con onda real filtrada (mismo preproceso que el cribado). */
-  patientViewActive?: boolean;
+  /** La lectura viene de «Simular lectura (modo demo)», no del sensor. */
+  demo?: boolean;
 }) {
   const flags = parseEcgFlagsCsv(flagsCsv);
   const q = (quality ?? "") as EcgWaveQuality | "";
@@ -55,7 +61,7 @@ export function EcgScreenChips({
           <span
             className={`rounded-lg border px-2.5 py-1 text-sm font-bold ${qualityTone(q)}`}
           >
-            Calidad: {q === "good" ? "buena" : q === "fair" ? "aceptable" : "mala"}
+            {QUALITY_LABEL[q] ?? `Calidad: ${q}`}
           </span>
         ) : null}
         {estimatedHr ? (
@@ -74,9 +80,9 @@ export function EcgScreenChips({
       </div>
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
-        {patientViewActive
-          ? " Vista paciente: interpretación a ritmo sinusal (ensemble de latidos reales o modelo PQRST anclado a R/RR medidos). El cribado usa la señal cruda filtrada (no es diagnóstico)."
-          : null}
+        {demo
+          ? " MODO DEMO: esta onda es simulada, no viene del paciente."
+          : " La onda es la señal real del sensor con filtro de monitor (0.67–40 Hz y supresor de 60 Hz); no se dibujan latidos simulados."}
       </p>
     </div>
   );

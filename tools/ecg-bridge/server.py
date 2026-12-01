@@ -3,29 +3,41 @@
 Bridge MD100C_P (BLE Card ECG) → MaindHealth estación
 http://127.0.0.1:3928
 
-Solo captura la onda (trazado) para el kiosko.
-La frecuencia cardiaca (lpm) NO se toma de este aparato:
+Solo captura la onda (trazado) para el kiosko y la entrega CRUDA: aquí no
+se filtra ni se suaviza nada (la limpieza vive en src/lib/kiosk/ecg-preprocess.ts).
+La frecuencia cardiaca oficial (lpm) NO se toma de este aparato:
 viene del oxímetro CMS50D+ en el paso de SpO₂.
 
-Decodificación de onda ChoiceMMed (trama 16 B):
-  0x01 + 5×[LO, HI, FLAG] → amplitud = LO | (HI<<8).
-  En MD100C_P suele intercalarse un byte/constante ~34 (no es amplitud);
-  si no se filtra, el trazo sale triangular / “diente de sierra”.
-  Fallback ecg.py: data[3] si 30..200.
+Protocolo de onda (verificado contra capturas reales, 2026-12):
+  Cada trama viaja en dos notificaciones BLE de 20 B, ~11.4 tramas/s:
+    H: 55 AA 22 22 00 + 15 B de muestras
+    D: 18 B de muestras + 1 B de estado + 1 B checksum
+  El byte de estado parece ser la FC que calcula el propio aparato (en las
+  capturas limpias coincide con el RR visible: 70 lpm ↔ RR 0.85 s). Se guarda
+  en la captura como referencia; el kiosko no lo usa.
+  checksum = suma de los bytes de la trama desde el índice 2 hasta el
+  penúltimo, módulo 256.
+  Las muestras van empaquetadas a 12 bits, dos por cada 3 bytes:
+    A = (b0 << 4) | (b1 >> 4)        B = ((b1 & 0x0F) << 8) | b2
+  → 22 muestras por trama = 250 Hz (la ficha del fabricante dice 250 Hz).
+  Rieles del ADC (dedos fuera de las placas): 728 y 3368.
+  Sin contacto el aparato manda 55 AA 24 02 00 01 01 28 y deja de transmitir
+  onda; al volver manda 55 AA 24 02 00 00 01 27 y reanuda. El tiempo en pausa
+  se rellena con ceros para conservar el eje de tiempo.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-import math
 import os
+import statistics
 import threading
 import time
-from collections import Counter, deque
+from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from bleak import BleakClient
 
@@ -35,12 +47,27 @@ TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip
 READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "240000"))
 # Segundos de captura desde que arranca la medición (1.5 min).
 MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "90"))
-# Alineado al mínimo de cribado (~90 pts post-strip) para no cerrar con buffers inútiles.
-MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "90"))
+# Tasa de muestreo del MD100C_P (fabricante: 250 Hz; medida en capturas: 250.1).
+SAMPLE_RATE_HZ = float(os.environ.get("ECG_SAMPLE_RATE_HZ", "250"))
+# Las muestras son cuentas crudas del ADC de 12 bits.
+WAVE_FORMAT = "adc12"
+ADC_RAIL_LOW = 736
+ADC_RAIL_HIGH = 3360
+# Sin contacto el aparato deja de transmitir (avisa con 55 AA 24 02 00 01).
+# Faltante acumulado a partir del cual se inserta el hueco en la onda (el
+# jitter de BLE medido en capturas limpias llega a ~0.26 s).
+GAP_FILL_SEC = 0.5
+# Faltante a partir del cual /progress avisa «sin contacto» en vivo.
+STREAM_PAUSE_SEC = 1.0
+# Valor con el que se marca el tiempo en pausa: por debajo del riel del ADC.
+PAUSE_SAMPLE = 0
+# Mínimo para aceptar un trazado: ~5 s de señal.
+MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "1250"))
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
-# ~90 s @ ~125 Hz (decode 55AA22 + continuación; antes ~60 Hz mal muestreado).
-WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "16000"))
-WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "12000"))
+# 120 s @ 250 Hz: cabe la medición completa de 1.5 min.
+WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "30000"))
+# En vivo solo viajan los últimos 20 s; la onda completa va en /read.
+WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "5000"))
 
 # Comandos de activación (mismos que ecg.py / script de estación).
 ACTIVATE_COMMANDS = [
@@ -71,20 +98,26 @@ _wave_t0: float | None = None
 _wave_t_first: float | None = None
 _wave_t_last: float | None = None
 _packet_log: list[dict[str, Any]] = []
+_device_hr: list[int] = []
 
 
-def _compute_sample_rate_hz(total: int) -> float | None:
+def _measured_rate_hz(total: int) -> float | None:
     """
-    Fs por ventana activa de muestras (no wall-clock desde connect).
-    Evita basura tipo 7.5 Hz cuando hubo dedos sueltos al inicio/final.
+    Tasa medida con los timestamps de llegada BLE. Solo diagnóstico (se guarda
+    en la captura): la tasa que se reporta al kiosko es la nominal del aparato.
     """
     if total <= 8 or _wave_t_first is None or _wave_t_last is None:
         return None
     span = max(0.25, _wave_t_last - _wave_t_first)
-    rate = (total - 1) / span
-    if rate < 20 or rate > 200:
+    return round((total - 1) / span, 1)
+
+
+def _device_hr_median() -> int | None:
+    """Mediana de la FC que reporta el propio aparato (últimos ~10 s)."""
+    recent = [v for v in _device_hr[-110:] if 30 <= v <= 240]
+    if len(recent) < 10:
         return None
-    return round(rate, 1)
+    return int(statistics.median(recent))
 
 
 def set_progress(phase: str, message: str) -> None:
@@ -93,115 +126,106 @@ def set_progress(phase: str, message: str) -> None:
         _progress["message"] = message
         _progress["device"] = "md100c_p"
         _progress["wavePoints"] = _wave_total
-        rate = _compute_sample_rate_hz(_wave_total)
-        if rate is not None:
-            _progress["sampleRateHz"] = rate
-        elif "sampleRateHz" in _progress:
-            del _progress["sampleRateHz"]
+        _progress["sampleRateHz"] = SAMPLE_RATE_HZ
+        _progress["waveFormat"] = WAVE_FORMAT
+
+
+def _missing_samples(now: float) -> int:
+    """
+    Muestras que el reloj dice que ya debieron llegar y no llegaron (pausa de
+    transmisión o tramas perdidas). Se compara el total acumulado contra el
+    tiempo transcurrido, no el hueco entre dos paquetes: así el jitter de BLE
+    (paquetes que llegan tarde y en ráfaga, sin pérdida) no cuenta como hueco.
+    Llamar con _lock tomado.
+    """
+    if _wave_t_first is None:
+        return 0
+    expected = (now - _wave_t_first) * SAMPLE_RATE_HZ
+    return max(0, min(int(round(expected - _wave_total)), WAVE_BUFFER_MAX))
 
 
 def get_progress() -> dict[str, Any]:
     with _lock:
         out = dict(_progress)
-        if _wave_samples:
-            wave = list(_wave_samples)
-            if len(wave) > WAVE_PROGRESS_POINTS:
-                wave = wave[-WAVE_PROGRESS_POINTS:]
-            out["wave"] = wave
-        else:
-            out["wave"] = []
+        wave = list(_wave_samples)
+        # Pausa en curso: el buffer no avanza porque no llegan paquetes, así
+        # que el hueco se agrega aquí para que la gráfica en vivo no se congele.
+        if out.get("phase") == "measure":
+            missing = _missing_samples(time.monotonic())
+            if missing >= STREAM_PAUSE_SEC * SAMPLE_RATE_HZ:
+                wave += [PAUSE_SAMPLE] * missing
+                out["leadOff"] = True
+                out["message"] = "Sin contacto. Ponga los dedos firmes en las placas."
+        out["wave"] = wave[-WAVE_PROGRESS_POINTS:]
         return out
 
 
-def _strip_protocol_constant(pts: list[int]) -> list[int]:
-    """
-    Quita el canal constante (~34) intercalado en MD100C_P.
-    Ejemplo crudo: 34,146,34,147,34,152 → 146,147,152.
-    """
-    if len(pts) < 4:
-        return pts
-
-    even = pts[0::2]
-    odd = pts[1::2]
-
-    def mostly_constant(xs: list[int]) -> tuple[bool, int]:
-        if not xs:
-            return False, 0
-        val, n = Counter(xs).most_common(1)[0]
-        return n >= max(2, int(len(xs) * 0.65)), val
-
-    even_c, even_v = mostly_constant(even)
-    odd_c, odd_v = mostly_constant(odd)
-    # Un índice es casi fijo (~34) y el otro varía → quedarnos con el variable.
-    if even_c and not odd_c and 20 <= even_v <= 45:
-        return odd
-    if odd_c and not even_c and 20 <= odd_v <= 45:
-        return even
-
-    val, n = Counter(pts).most_common(1)[0]
-    if n >= max(3, int(len(pts) * 0.35)) and 20 <= val <= 45:
-        cleaned = [p for p in pts if p != val]
-        if len(cleaned) >= 2:
-            return cleaned
-    return pts
-
-
-def _triplets_lo(body: bytes) -> list[int]:
-    """Extrae LO de grupos [LO, HI, FLAG] (amplitud útil del MD100C_P)."""
+def unpack_12bit(body: bytes) -> list[int]:
+    """Dos muestras de 12 bits por cada 3 bytes: [AAAAAAAA][AAAABBBB][BBBBBBBB]."""
     pts: list[int] = []
     n = len(body) - (len(body) % 3)
     for i in range(0, n, 3):
-        pts.append(int(body[i]))
+        b0, b1, b2 = body[i], body[i + 1], body[i + 2]
+        pts.append((b0 << 4) | (b1 >> 4))
+        pts.append(((b1 & 0x0F) << 8) | b2)
     return pts
 
 
-def extract_wave_points(data: bytes) -> list[int]:
+def _is_wave_head(data: bytes) -> bool:
+    return len(data) == 20 and data[0] == 0x55 and data[1] == 0xAA and data[2] == 0x22
+
+
+def _is_wave_tail(data: bytes) -> bool:
+    return len(data) == 20 and not (data[0] == 0x55 and data[1] == 0xAA)
+
+
+class WaveFrameAssembler:
     """
-    Onda ChoiceMMed BLE (MD100C_P) — capturas reales 2026-12:
+    Junta las dos notificaciones (H + D) de cada trama de onda, valida el
+    checksum y devuelve las 22 muestras crudas de 12 bits.
 
-    Flujo típico ~11 Hz de pares:
-      H: 55 AA 22 22 00 + 5×[LO,HI,FLAG]   (20 B)
-      D: 6×[LO,HI,FLAG] + 2 B trailer       (20 B)
-
-    Amplitud útil = LO (0–255). HI/FLAG no aportan el trazo en este firmware.
-    Antes solo se tomaba data[3] del paquete D → ~1 muestra/11 Hz (basura).
-
-    Legacy: trama 0x01 + 5×[LO,HI,FLAG] (uint16 + strip ~34).
+    Una trama con checksum malo se descarta entera. Si se pierde una de las
+    dos mitades (no hay con qué validar), se entregan las muestras de la mitad
+    que sí llegó: es dato real y tirarlo solo agranda el hueco.
     """
-    if not data:
-        return []
 
-    # Trama de onda con cabecera ChoiceMMed (cmd 0x22).
-    if (
-        len(data) >= 20
-        and data[0] == 0x55
-        and data[1] == 0xAA
-        and data[2] == 0x22
-    ):
-        pts = _triplets_lo(data[5:20])
-        if len(pts) >= 2:
-            return pts
+    def __init__(self) -> None:
+        self._head: bytes | None = None
+        self.checksum_errors = 0
+        self.orphans = 0
 
-    # Paquete de continuación (sin 55 AA): 6 triplets + 2 trailer.
-    if len(data) == 20 and not (data[0] == 0x55 and data[1] == 0xAA):
-        pts = _triplets_lo(data[:18])
-        if len(pts) >= 2:
-            return pts
+    def reset(self) -> None:
+        self._head = None
+        self.checksum_errors = 0
+        self.orphans = 0
 
-    # Legacy 0x01 + 5×[LO,HI,FLAG] → uint16, luego strip ~34.
-    if data[0] == 0x01 and len(data) >= 16:
-        pts = []
-        for i in range(1, 16, 3):
-            if i + 1 >= len(data):
-                break
-            lo = int(data[i])
-            hi = int(data[i + 1])
-            pts.append(lo | (hi << 8))
-        pts = _strip_protocol_constant(pts)
-        if len(pts) >= 2:
-            return pts
+    def feed(self, data: bytes) -> tuple[list[int], int | None]:
+        """Devuelve (muestras, byte de FC del aparato o None)."""
+        if _is_wave_head(data):
+            stale = self._head
+            self._head = data
+            if stale is not None:
+                self.orphans += 1
+                return unpack_12bit(stale[5:20]), None
+            return [], None
 
-    return []
+        if _is_wave_tail(data):
+            head = self._head
+            self._head = None
+            if head is None:
+                self.orphans += 1
+                return unpack_12bit(data[:18]), None
+            frame = head + data
+            if (sum(frame[2:-1]) & 0xFF) != frame[-1]:
+                self.checksum_errors += 1
+                return [], None
+            return unpack_12bit(head[5:20]) + unpack_12bit(data[:18]), data[18]
+
+        # Tramas de control (55 AA 20 / 55 AA 24): no llevan onda.
+        return [], None
+
+
+_assembler = WaveFrameAssembler()
 
 
 def _log_hex(data: bytes, note: str = "") -> None:
@@ -217,11 +241,13 @@ def notification_handler(_sender: Any, data: bytearray) -> None:
     global _wave_total, _wave_t0, _wave_t_first, _wave_t_last
     raw = bytes(data)
     now = time.monotonic()
-    points = extract_wave_points(raw)
+    points, device_hr = _assembler.feed(raw)
     note = f"wave+{len(points)} " if points else ""
     _log_hex(raw, note)
 
     with _lock:
+        if device_hr is not None:
+            _device_hr.append(device_hr)
         if CAPTURE_HEX and len(_packet_log) < 8000:
             _packet_log.append(
                 {
@@ -240,6 +266,13 @@ def notification_handler(_sender: Any, data: bytearray) -> None:
             _wave_t0 = now
         if _wave_t_first is None:
             _wave_t_first = now
+        # El aparato deja de transmitir mientras no hay contacto. Ese tiempo
+        # se marca con ceros (bajo el riel del ADC = «sin señal») para que el
+        # eje de tiempo no se encoja y el kiosko lo dibuje como hueco.
+        missing = _missing_samples(now)
+        if missing >= GAP_FILL_SEC * SAMPLE_RATE_HZ:
+            _wave_samples.extend([PAUSE_SAMPLE] * missing)
+            _wave_total += missing
         _wave_t_last = now
         _wave_samples.extend(points)
         _wave_total += len(points)
@@ -290,7 +323,8 @@ def _wave_stats(wave: list[int]) -> dict[str, Any]:
     mn = min(wave)
     mx = max(wave)
     mean = sum(wave) / len(wave)
-    floor = sum(1 for x in wave if x <= 50)
+    # Muestras en el riel del ADC = dedos fuera de las placas.
+    rail = sum(1 for x in wave if x <= ADC_RAIL_LOW or x >= ADC_RAIL_HIGH)
     diffs = [abs(wave[i] - wave[i - 1]) for i in range(1, len(wave))]
     mad = (sum(diffs) / len(diffs)) if diffs else 0.0
     return {
@@ -299,7 +333,7 @@ def _wave_stats(wave: list[int]) -> dict[str, Any]:
         "max": mx,
         "mean": round(mean, 1),
         "span": mx - mn,
-        "floorPct": round(100.0 * floor / len(wave), 1),
+        "railPct": round(100.0 * rail / len(wave), 1),
         "madDiff": round(mad, 2),
     }
 
@@ -307,7 +341,7 @@ def _wave_stats(wave: list[int]) -> dict[str, Any]:
 def _save_capture(
     wave: list[int],
     total: int,
-    rate: float | None,
+    measured_rate: float | None,
     packets: list[dict[str, Any]],
     *,
     kind: str = "final",
@@ -323,7 +357,12 @@ def _save_capture(
             "kind": kind,
             "address": TARGET_ADDRESS,
             "wavePoints": total,
-            "sampleRateHz": rate,
+            "sampleRateHz": SAMPLE_RATE_HZ,
+            "measuredRateHz": measured_rate,
+            "waveFormat": WAVE_FORMAT,
+            "deviceHr": _device_hr_median(),
+            "checksumErrors": _assembler.checksum_errors,
+            "orphanPackets": _assembler.orphans,
             "stats": _wave_stats(wave),
             "wave": wave,
             "packets": packets if CAPTURE_HEX else [],
@@ -352,6 +391,8 @@ async def measure_once() -> dict[str, Any]:
         _wave_t_first = None
         _wave_t_last = None
         _packet_log = []
+        _device_hr.clear()
+        _assembler.reset()
         _patient_done = False
         _hex_logged = 0
 
@@ -417,7 +458,7 @@ async def measure_once() -> dict[str, Any]:
                     with _lock:
                         snap_wave = list(_wave_samples)
                         snap_total = _wave_total
-                        snap_rate = _compute_sample_rate_hz(snap_total)
+                        snap_rate = _measured_rate_hz(snap_total)
                         snap_packets = list(_packet_log[-200:])
                     _save_capture(
                         snap_wave,
@@ -436,7 +477,7 @@ async def measure_once() -> dict[str, Any]:
             with _lock:
                 wave = list(_wave_samples)
                 total = _wave_total
-                rate = _compute_sample_rate_hz(total)
+                measured_rate = _measured_rate_hz(total)
                 packets = list(_packet_log)
 
             if total < MIN_WAVE_POINTS:
@@ -445,19 +486,20 @@ async def measure_once() -> dict[str, Any]:
                     "Mantenga los dedos firmes en las placas ~1.5 min y toque Ya terminó."
                 )
 
-            capture_path = _save_capture(wave, total, rate, packets)
+            capture_path = _save_capture(wave, total, measured_rate, packets)
             rhythm = "Trazado ECG registrado (MD100C_P)"
             set_progress("idle", f"{rhythm} · {total} puntos")
             out: dict[str, Any] = {
                 "ok": True,
                 "rhythm": rhythm,
                 "wavePoints": total,
-                "wave": wave[-WAVE_PROGRESS_POINTS:],
+                # Onda completa y cruda (cuentas ADC); el kiosko la limpia.
+                "wave": wave,
+                "sampleRateHz": SAMPLE_RATE_HZ,
+                "waveFormat": WAVE_FORMAT,
                 "source": "md100c_p",
                 "address": TARGET_ADDRESS,
             }
-            if rate is not None:
-                out["sampleRateHz"] = rate
             if capture_path:
                 out["capturePath"] = capture_path
             return out
@@ -529,10 +571,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         global _patient_done, _reading
 
-        parsed = urlparse(self.path)
-        path = parsed.path
-        qs = parse_qs(parsed.query)
-        body = self._read_json()
+        path = urlparse(self.path).path
+        self._read_json()  # consume el cuerpo; no lleva parámetros
 
         if path == "/continue":
             with _lock:
@@ -542,44 +582,6 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/read":
-            simulate = qs.get("simulate", ["0"])[0] == "1" or body.get("simulate") is True
-            if simulate:
-                # Ritmo sinusal (P–QRS–T) tipo papel “NORMAL SINUS RHYTHM”. ~72 lpm @ 60 Hz.
-                def _lobe(t, center, half_w, amp):
-                    d = abs(t - center)
-                    if d >= half_w or half_w <= 0:
-                        return 0.0
-                    return amp * (math.sin((1.0 - d / half_w) * (math.pi / 2.0)) ** 2)
-
-                synthetic = []
-                sample_rate = 60.0
-                bpm = 72.0
-                spb = max(20, int(round((60.0 / bpm) * sample_rate)))
-                rr = spb / sample_rate
-                t_r = min(0.3, rr * 0.34)
-                t_p, t_q, t_s, t_t = t_r - 0.18, t_r - 0.022, t_r + 0.028, t_r + 0.24
-                for i in range(5400):
-                    t = (i % spb) / sample_rate
-                    y = 512.0
-                    y += _lobe(t, t_p, 0.05, 28.0)
-                    y -= _lobe(t, t_q, 0.012, 22.0)
-                    y += _lobe(t, t_r, 0.018, 240.0)
-                    y -= _lobe(t, t_s, 0.022, 95.0)
-                    y += _lobe(t, t_t, 0.1, 58.0)
-                    synthetic.append(int(round(y)))
-                self._send(
-                    200,
-                    {
-                        "ok": True,
-                        "rhythm": "Trazado ECG registrado (MD100C_P)",
-                        "wavePoints": len(synthetic),
-                        "wave": synthetic,
-                        "source": "md100c_p",
-                        "simulated": True,
-                    },
-                )
-                return
-
             with _lock:
                 if _reading:
                     self._send(409, {"ok": False, "error": "Ya hay una lectura de ECG en curso."})
