@@ -1720,7 +1720,7 @@ export function PatientKioskWizard() {
           accept.reason?.trim() ||
           screen.summaryEs?.trim() ||
           "señal con movimiento o contacto inestable";
-        const msg = `No se puede analizar el ECG (INOP): ${detail}. ${tip}`;
+        const msg = `ECG no aceptado (contacto/SQI): ${detail}. ${tip}`;
         setEcgLiveNoisy(true);
         setEcgStatusMsg(msg);
         setError(msg);
@@ -1729,9 +1729,10 @@ export function PatientKioskWizard() {
       }
 
       // FC oficial = oxímetro; el ECG aporta trazado + cribado no diagnóstico.
+      const cribadoSummary = `${screen.summaryEs} · Cribado 1 derivación (no diagnóstico)`;
       const patch: VitalsDraft = {
         ecgStatus: "done",
-        ecgRhythm: screen.summaryEs,
+        ecgRhythm: cribadoSummary,
         ecgQuality: screen.quality,
         ecgFlags: ecgFlagsToCsv(screen.flags),
         ecgEstimatedHr:
@@ -1742,7 +1743,7 @@ export function PatientKioskWizard() {
       await kioskApi.patchVitals(patch, "done");
       setDeviceStatus("done");
       setEcgLiveNoisy(false);
-      setEcgStatusMsg(screen.summaryEs);
+      setEcgStatusMsg(cribadoSummary);
     } catch (err) {
       setDeviceStatus("retry");
       const msg = err instanceof Error ? err.message : "No se pudo leer el ECG";
@@ -3253,7 +3254,7 @@ export function PatientKioskWizard() {
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
           capturingLabel="Ya terminó"
-          captureHelp="Ideal ~1.5 min (mín. ~30 s seguidos con contacto; luego Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
+          captureHelp="Ideal ~1.5 min (mín. ~30 s seguidos con buen contacto; luego Ya terminó). Si SQI/contacto fallan, se rechaza y hay que repetir. Pulso oficial = oxímetro. Cribado 1L: no diagnostica cardiopatías."
           capturing={ecgCapturing}
           captureCanConfirm
           hideGuideWhenReading
@@ -3272,8 +3273,8 @@ export function PatientKioskWizard() {
                 }
                 caption={
                   ecgLiveNoisy
-                    ? "Señal cruda ruidosa — mostrando trazo limpio · afloje / quédese quieto"
-                    : "Filtro display 1–18 Hz · trazo limpio"
+                    ? "Contacto débil — trazo limpio de referencia · afloje / humedezca / quieto"
+                    : "Cribado en vivo · display 1–18 Hz · no diagnóstico"
                 }
                 variant="paper"
               />
@@ -3300,16 +3301,17 @@ export function PatientKioskWizard() {
                       ecgIsDemo
                         ? "DEMO · onda simulada (no es del paciente)"
                         : ecgStripDisplay.rhythmMode === "ensemble"
-                          ? "ECG · complejo mediano (AHA)"
+                          ? "Cribado · complejo mediano"
                           : ecgStripDisplay.rhythmMode === "paced"
-                            ? "ECG · ritmo estimado (RR/SpO₂)"
-                            : "ECG · trazado filtrado"
+                            ? "Cribado · ritmo estimado (RR/SpO₂)"
+                            : "Cribado · trazado filtrado"
                     }
                     caption={
                       ecgIsDemo
                         ? "Simulación"
                         : [
-                            "Filtro display 1–18 Hz",
+                            "No diagnóstico",
+                            "display 1–18 Hz",
                             ecgStripDisplay.rhythmMode === "ensemble"
                               ? "Mediana de latidos"
                               : "Plantilla al RR",

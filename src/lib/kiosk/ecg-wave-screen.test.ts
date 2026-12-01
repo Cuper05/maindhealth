@@ -7,8 +7,10 @@ import {
   assessEcgCaptureAcceptability,
   longestFiniteRunSec,
   ECG_MIN_CONTINUOUS_USEFUL_SEC,
+  ECG_MIN_RELIABLE_SEC,
   ECG_MIN_USEFUL_SEC,
   ECG_MAX_LEAD_OFF_FRAC,
+  ECG_DEVICE_OX_MAX_DIFF_BPM,
   assessRrIrregularity,
   beatTemplateSqi,
   detectQrs,
@@ -431,16 +433,49 @@ describe("longestFiniteRunSec + assessEcgCaptureAcceptability", () => {
     ).toBe(true);
   });
 
-  it("acepta señal quieta larga con FC", () => {
+  it("acepta señal quieta larga con FC y SQI alto", () => {
     const sig = cleanRegular(72, 40);
-    const screen = analyzeEcgWave(sig, pre);
+    const screen = analyzeEcgWave(sig, { ...pre, oximeterHr: 72, deviceHr: 73 });
     const accept = assessEcgCaptureAcceptability(sig, screen, FS);
     expect(screen.estimatedHr).not.toBeNull();
+    expect(screen.signalQualityIndex).toBeGreaterThanOrEqual(TEMPLATE_SQI_ACCEPTABLE);
+    expect(screen.reliableSec).toBeGreaterThanOrEqual(ECG_MIN_RELIABLE_SEC);
     expect(accept.ok).toBe(true);
     expect(accept.continuousUsefulSec).toBeGreaterThanOrEqual(
       ECG_MIN_CONTINUOUS_USEFUL_SEC,
     );
     expect(accept.usefulSec).toBeGreaterThanOrEqual(ECG_MIN_USEFUL_SEC);
+  });
+
+  it("rechaza si FC del aparato discrepa mucho del SpO₂", () => {
+    const sig = cleanRegular(72, 40);
+    const screen = analyzeEcgWave(sig, {
+      ...pre,
+      oximeterHr: 72,
+      deviceHr: 72 + ECG_DEVICE_OX_MAX_DIFF_BPM + 5,
+    });
+    // Forzar campos de cruce en el screen (analyze ya los pone).
+    const accept = assessEcgCaptureAcceptability(sig, screen, FS);
+    expect(accept.ok).toBe(false);
+    expect(accept.reason).toMatch(/aparato|SpO/i);
+  });
+
+  it("rechaza SQI bajo aunque haya muchos segundos de contacto", () => {
+    const motion = cleanMotion(40, 7);
+    const screen = analyzeEcgWave(motion, pre);
+    const accept = assessEcgCaptureAcceptability(motion, {
+      ...screen,
+      // Simula captura larga con riel bajo pero latidos no correlacionados.
+      quality: "fair",
+      flags: [],
+      estimatedHr: 88,
+      leadOffFraction: 0.05,
+      signalQualityIndex: 0.4,
+      reliableSec: 2,
+      summaryEs: "ruido",
+    }, FS);
+    expect(accept.ok).toBe(false);
+    expect(accept.reason).toMatch(/SQI|estables/i);
   });
 });
 

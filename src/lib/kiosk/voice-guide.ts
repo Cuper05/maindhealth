@@ -64,6 +64,7 @@ export const ECG_CONTACT_CHECKLIST = [
   "No apriete las placas (manual: contacto firme sin presión).",
   "Piel muy seca → humedezca un poco; piel mojada o con sudor → seque antes.",
   "Quédese quieto: manos apoyadas, sin hablar ni tensar los brazos.",
+  "Si el aviso dice contacto malo, no continúe: afloje, humedezca y repita ≥30 s seguidos.",
 ] as const;
 
 /** Frases humanas por paso — guía hablada del kiosko táctil. */

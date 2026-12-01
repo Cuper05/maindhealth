@@ -11,7 +11,7 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **Cribado** = señal monitor limpia (0.67–40 Hz). **Pantalla** = siempre limpia basura del MD100C_P (`cleanEcgForDisplay`: relleno de blinks + **1–18 Hz** + suavizado) y redibuja con complejo mediano AHA o paced. No se oculta la onda con INOP. Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue inventada y rotulada.
 
-**Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles / tramo continuo &lt; 8 s (`assessEcgCaptureAcceptability`).
+**Aceptación (paso 1, gate duro):** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; **20 %** / &lt; 30 s útiles / tramo continuo &lt; 8 s / **SQI &lt; 0.66** / **tramos confiables &lt; 8 s** / FC aparato vs SpO₂ &gt; ±30 lpm (`assessEcgCaptureAcceptability`). La UI nunca muestra «Kalman»; pantalla = ensemble/paced rotulado como cribado no diagnóstico.
 
 ## 1. Qué entrega el aparato (protocolo BLE verificado)
 
