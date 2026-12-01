@@ -12,8 +12,9 @@ const FLAG_LABEL: Record<EcgScreenFlag, string> = {
   bradycardia: "Posible bradicardia (< 60 lpm)",
   tachycardia: "Posible taquicardia (> 100 lpm)",
   irregular: "Ritmo irregular",
-  possible_af: "Sospecha irregularidad tipo FA",
+  possible_af: "Sospecha irregularidad tipo FA (revisar)",
   hr_mismatch: "FC trazado ≠ oxímetro",
+  device_hr_mismatch: "FC aparato ≠ trazado",
   low_confidence: "Trazado con movimiento · FC del ECG no confiable",
 };
 
@@ -40,12 +41,15 @@ export function EcgScreenChips({
   quality,
   flagsCsv,
   estimatedHr,
+  oximeterHr,
   compact = false,
   demo = false,
 }: {
   quality?: string | null;
   flagsCsv?: string | null;
   estimatedHr?: string | null;
+  /** FC del oxímetro (oficial) para cruce visual. */
+  oximeterHr?: string | null;
   compact?: boolean;
   /** La lectura viene de «Simular lectura (modo demo)», no del sensor. */
   demo?: boolean;
@@ -53,6 +57,7 @@ export function EcgScreenChips({
   const flags = parseEcgFlagsCsv(flagsCsv);
   const q = (quality ?? "") as EcgWaveQuality | "";
   if (!q && !flags.length && !estimatedHr) return null;
+  const ox = oximeterHr?.trim() || "";
 
   return (
     <div className={`shrink-0 space-y-2 ${compact ? "" : "rounded-2xl border border-rose-200/80 bg-white/80 px-3 py-2.5"}`}>
@@ -64,9 +69,14 @@ export function EcgScreenChips({
             {QUALITY_LABEL[q] ?? `Calidad: ${q}`}
           </span>
         ) : null}
+        {ox ? (
+          <span className="rounded-lg border border-teal-300/60 bg-teal-50 px-2.5 py-1 text-sm font-bold text-teal-950">
+            SpO₂ · FC {ox} lpm
+          </span>
+        ) : null}
         {estimatedHr ? (
           <span className="rounded-lg border border-[#1d6eb8]/30 bg-[#f0f7ff] px-2.5 py-1 text-sm font-bold text-[#0b4f8a]">
-            FC estimada ~{estimatedHr} lpm
+            ECG · FC ~{estimatedHr} lpm
           </span>
         ) : null}
         {flags.map((f) => (
@@ -82,7 +92,7 @@ export function EcgScreenChips({
         {ECG_SCREEN_DISCLAIMER}
         {demo
           ? " MODO DEMO: esta onda es simulada, no viene del paciente."
-          : " La gráfica se genera con los latidos/RR de su medición (promedio de latidos reales o plantilla P–QRS–T al ritmo medido). El cribado usa la señal limpia del sensor; no es un ECG diagnóstico de 12 derivaciones."}
+          : " La gráfica muestra el trazado limpio del sensor (mejor ventana). Se cruzan FC SpO₂, FC ECG y, si la calidad alcanza, la FC del aparato."}
       </p>
     </div>
   );

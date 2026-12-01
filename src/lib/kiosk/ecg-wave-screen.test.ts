@@ -26,6 +26,7 @@ import {
   buildDemoEcgWave,
   buildLiveMeasuredRhythmWave,
   buildMeasuredRhythmWave,
+  selectClinicalEcgStrip,
 } from "./station-ecg";
 
 const FS = FIXTURE_FS;
@@ -164,9 +165,9 @@ describe("analyzeEcgWave", () => {
     expect(Math.abs(r.estimatedHr! - 72)).toBeLessThanOrEqual(2);
     expect(r.flags).toEqual([]);
     expect(r.signalQualityIndex!).toBeGreaterThan(0.9);
-    expect(r.summaryEs).toMatch(/ritmo aparente regular/);
+    expect(r.summaryEs).toMatch(/sin discrepancias evidentes|ritmo aparente regular/);
     expect(r.summaryEs).toMatch(/latidos/);
-    expect(r.disclaimerEs.toLowerCase()).toContain("no es diagnóstico");
+    expect(r.disclaimerEs.toLowerCase()).toMatch(/no diagnostica|no es diagn/);
   });
 
   it("da el mismo resultado partiendo del crudo del sensor", () => {
@@ -250,6 +251,35 @@ describe("analyzeEcgWave", () => {
     expect(analyzeEcgWave(sig, { ...pre, oximeterHr: 75 }).flags).not.toContain(
       "hr_mismatch",
     );
+  });
+
+  it("device_hr_mismatch solo con SQI usable y desacuerdo vs ECG", () => {
+    const sig = cleanRegular(72, 40);
+    const bad = analyzeEcgWave(sig, { ...pre, deviceHr: 110, oximeterHr: 72 });
+    expect(bad.flags).toContain("device_hr_mismatch");
+    const ok = analyzeEcgWave(sig, { ...pre, deviceHr: 74, oximeterHr: 72 });
+    expect(ok.flags).not.toContain("device_hr_mismatch");
+    const motion = analyzeEcgWave(cleanMotion(40, 3), {
+      ...pre,
+      deviceHr: 140,
+    });
+    expect(motion.flags).not.toContain("device_hr_mismatch");
+  });
+
+  it("selectClinicalEcgStrip entrega la señal limpia (no sintética)", () => {
+    const sig = cleanRegular(72, 40);
+    const strip = selectClinicalEcgStrip(sig, {
+      sampleRateHz: FS,
+      windowSec: ECG_STRIP_SECONDS,
+    });
+    expect(strip.samples.length).toBe(ECG_STRIP_SECONDS * FS);
+    expect(strip.beatCount).toBeGreaterThan(8);
+    // Misma energía relativa que la señal limpia (no plantilla ECGSYN fija).
+    const srcMax = Math.max(...sig.map(Math.abs));
+    const stripMax = Math.max(
+      ...strip.samples.filter(Number.isFinite).map((v) => Math.abs(v)),
+    );
+    expect(stripMax).toBeGreaterThan(srcMax * 0.3);
   });
 
   it("la onda del modo demo pasa el cribado con su propia tasa", () => {

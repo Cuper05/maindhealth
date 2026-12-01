@@ -7,15 +7,11 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **El cribado** usa siempre la señal medida, limpia con filtros de monitor (fase cero). Ahí no se inventa nada.
 
-**La gráfica del paciente** se genera a partir de la medición (no es el trazo crudo ruidoso del dedo):
-1. **Ensemble** — promedio (mediana) de latidos reales centrados en R si SQI ≥ 0.55 (plantilla representativa AHA).
-2. **Paced ECGSYN** — lóbulos gaussianos P–QRS–T (McSharry/ECGSYN) a la FC del RR mediano medido o del oxímetro, con amplitud del sensor.
+**Límite:** 1 derivación en dedos secos **no diagnostica** (ACC/AHA 2023; VITAL-AF/SAFER: cribado 1L sugiere revisión, no sustituye ECG clínico).
 
-El **cribado** sigue mirando la señal limpia; si no es confiable, se obliga a repetir. No es un ECG diagnóstico de 12 derivaciones.
+**Gráfica clínica** = trazado limpio real (`selectClinicalEcgStrip` / vivo limpio). El cribado usa la misma señal. Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue siendo inventada y rotulada.
 
-La única onda inventada es «Simular lectura (modo demo)», rotulada «DEMO · onda simulada (no es del paciente)».
-
-**Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles. Coaching del fabricante: firme sin apretar, brazos relajados, piel seca → humedecer, Lead-off → repetir.
+**Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles.
 
 ## 1. Qué entrega el aparato (protocolo BLE verificado)
 
@@ -76,15 +72,12 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 - `scanEcgWindows` / `selectBestEcgWindow`: ventanas de 10 s cada 0.5 s; una ventana es **aceptable** si cumple las reglas de factibilidad de Orphanidou, no tiene huecos y su correlación latido-plantilla es ≥ 0.66.
 - `analyzeEcgWave`: la FC y las banderas de ritmo salen **solo de los tramos aceptables**. Si no hay ninguno, no se da FC (`low_confidence`, «trazado con movimiento, sin FC confiable»): con puro artefacto el detector contaría sacudidas como latidos y saldría una «taquicardia» falsa.
 
-### 3.4 Pantalla (`buildMeasuredRhythmWave` / `buildLiveMeasuredRhythmWave`)
+### 3.4 Pantalla (revisión / discrepancias)
 
-Algoritmos de generación (estándar en ECG digital / síntesis):
-- **Ensemble averaging** de latidos alineados al R (AHA complex representativo).
-- **ECGSYN / McSharry**: suma de gaussianas P–Q–R–S–T escalada a la amplitud R y espaciada al RR mediano (o FC del oxímetro).
-
-- **En vivo** (4 s) y **final** (10 s): siempre una de esas reconstrucciones (nunca el trazo crudo ruidoso).
-- Ritmo **regular** al RR mediano (no anclar a cada R ruidoso).
-- El cribado (`analyzeEcgWave`) usa la señal limpia; la gráfica es la reconstrucción.
+- **En vivo** (`selectLiveClinicalEcgStrip`): últimos 4 s de la señal limpia.
+- **Final** (`selectClinicalEcgStrip`): mejor ventana de 10 s de la señal limpia (Orphanidou / SQI).
+- `buildMeasuredRhythmWave` (ensemble / ECGSYN) queda disponible solo como utilidad auxiliar / demo; **no** es la tira clínica.
+- Cruce de fuentes en `analyzeEcgWave` (+ chips): SpO₂, FC ECG, FC aparato si SQI alto.
 
 ## 4. Lo que se probó sobre las capturas reales y se descartó
 

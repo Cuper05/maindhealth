@@ -10,8 +10,8 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildDemoEcgWave,
-  buildLiveMeasuredRhythmWave,
-  buildMeasuredRhythmWave,
+  selectClinicalEcgStrip,
+  selectLiveClinicalEcgStrip,
   DEMO_ECG_SAMPLE_RATE_HZ,
   ECG_LIVE_SECONDS,
   ECG_STRIP_SECONDS,
@@ -389,31 +389,30 @@ export function PatientKioskWizard() {
     if (Number.isFinite(est) && est > 0) return est;
     return 72;
   }, [vitalsDraft.heartRate, vitalsDraft.ecgEstimatedHr]);
-  /** En vivo: onda generada con R/RR que van saliendo (ensemble o ECGSYN). */
+  /** En vivo: señal limpia reciente (contacto / discrepancias reales). */
   const ecgLiveDisplay = useMemo(() => {
     if (!ecgCapturing || ecgWave.length === 0) return [] as number[];
-    return buildLiveMeasuredRhythmWave(ecgWave, {
+    return selectLiveClinicalEcgStrip(ecgWave, {
       sampleRateHz: ecgSampleRateHz,
       liveSec: ECG_LIVE_SECONDS,
-      fallbackBpm: ecgFallbackBpm,
-    }).samples;
-  }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
-  /** Tira final: ritmo generado a partir de latidos/RR medidos. */
+    });
+  }, [ecgCapturing, ecgWave, ecgSampleRateHz]);
+  /** Tira final clínica: mejor ventana limpia del sensor (para revisión). */
   const ecgStripDisplay = useMemo(() => {
     if (ecgCapturing || ecgWave.length === 0) {
       return {
         samples: [] as number[],
-        mode: "paced" as const,
         beatCount: 0,
-        displayBpm: 72,
+        displayBpm: null as number | null,
+        sqi: null as number | null,
+        acceptable: false,
       };
     }
-    return buildMeasuredRhythmWave(ecgWave, {
+    return selectClinicalEcgStrip(ecgWave, {
       sampleRateHz: ecgSampleRateHz,
       windowSec: ECG_STRIP_SECONDS,
-      fallbackBpm: ecgFallbackBpm,
     });
-  }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
+  }, [ecgCapturing, ecgWave, ecgSampleRateHz]);
   const calmSilencedRef = useRef(false);
   const doctorJoinedRef = useRef(false);
   const endingCallRef = useRef(false);
@@ -1679,6 +1678,7 @@ export function PatientKioskWizard() {
       const oxHr = Number(vitalsDraft.heartRate);
       const screen = analyzeEcgWave(wave, {
         oximeterHr: Number.isFinite(oxHr) ? oxHr : null,
+        deviceHr: sample.deviceHr ?? null,
         sampleRateHz: sample.sampleRateHz,
         alreadyPreprocessed: true,
       });
@@ -3239,7 +3239,7 @@ export function PatientKioskWizard() {
                 sampleRateHz={ecgSampleRateHz}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG en vivo · ritmo a partir de la medición"
+                label="ECG en vivo · señal limpia del sensor"
                 variant="paper"
               />
             ) : undefined
@@ -3251,6 +3251,7 @@ export function PatientKioskWizard() {
                   quality={vitalsDraft.ecgQuality}
                   flagsCsv={vitalsDraft.ecgFlags}
                   estimatedHr={vitalsDraft.ecgEstimatedHr}
+                  oximeterHr={vitalsDraft.heartRate}
                   demo={ecgIsDemo}
                 />
                 {ecgStripDisplay.samples.length > 0 ? (
@@ -3263,12 +3264,25 @@ export function PatientKioskWizard() {
                     label={
                       ecgIsDemo
                         ? "DEMO · onda simulada (no es del paciente)"
-                        : "ECG · ritmo generado a partir de latidos medidos"
+                        : "ECG · trazado limpio (revisión / discrepancias)"
                     }
                     caption={
-                      ecgStripDisplay.mode === "ensemble"
-                        ? `Promedio de ${ecgStripDisplay.beatCount} latidos reales · ~${ecgStripDisplay.displayBpm} lpm`
-                        : `Ritmo medido ~${ecgStripDisplay.displayBpm} lpm (plantilla P–QRS–T)`
+                      ecgIsDemo
+                        ? "Simulación"
+                        : [
+                            ecgStripDisplay.acceptable
+                              ? "Ventana SQI aceptable"
+                              : "Mejor ventana disponible",
+                            ecgStripDisplay.sqi != null
+                              ? `SQI ${ecgStripDisplay.sqi.toFixed(2)}`
+                              : null,
+                            ecgStripDisplay.displayBpm != null
+                              ? `~${ecgStripDisplay.displayBpm} lpm`
+                              : null,
+                            `${ecgStripDisplay.beatCount} R`,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")
                     }
                     variant="paper"
                   />

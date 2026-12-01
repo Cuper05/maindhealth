@@ -24,6 +24,7 @@ export type EcgScreenFlag =
   | "irregular"
   | "possible_af"
   | "hr_mismatch"
+  | "device_hr_mismatch"
   | "low_confidence";
 
 export type EcgWaveScreenResult = {
@@ -37,10 +38,16 @@ export type EcgWaveScreenResult = {
   signalQualityIndex: number | null;
   /** Fracción del trazado sin contacto (ADC saturado). */
   leadOffFraction: number;
+  /** Segundos de ventanas SQI aceptables. */
+  reliableSec: number;
+  /** FC oxímetro usada en el cruce (si se pasó). */
+  oximeterHr: number | null;
+  /** FC del byte de estado del aparato (si se pasó y era usable). */
+  deviceHr: number | null;
 };
 
 export const ECG_SCREEN_DISCLAIMER =
-  "Cribado automático del trazado (lead de dedos). No es diagnóstico; el médico interpreta el caso.";
+  "Cribado de 1 derivación (dedos). Sirve para detectar discrepancias y priorizar revisión; NO diagnostica. Un diagnóstico de ritmo requiere ECG clínico (p. ej. 12 derivaciones) e interpretación profesional (ACC/AHA).";
 
 const DEFAULT_SAMPLE_RATE_HZ = MD100C_SAMPLE_RATE_HZ;
 /** Menos de esto no alcanza ni para dos RR. */
@@ -67,25 +74,31 @@ export const ECG_SCREEN_THRESHOLDS = {
   rrCvIrregular: 0.35,
   rmssdNormIrregular: 0.32,
   /**
-   * FA en lead de dedos es poco fiable → desactivada por defecto.
-   * (Seguía saliendo por ruido aunque la FC mediana fuera normal.)
+   * Sospecha FA solo con SQI alto y tramos confiables (cribado 1L:
+   * VITAL-AF / SAFER — sugiere revisión, no diagnostica).
    */
-  enablePossibleAf: false,
-  rrCvPossibleAf: 0.4,
-  rmssdNormPossibleAf: 0.36,
-  minPeaksForAfSuspect: 16,
-  minRrForAfSuspect: 12,
+  enablePossibleAf: true,
+  rrCvPossibleAf: 0.42,
+  rmssdNormPossibleAf: 0.38,
+  minPeaksForAfSuspect: 18,
+  minRrForAfSuspect: 14,
   /** Si >20% de RR son outliers vs mediana, el detector está ruidoso. */
-  maxOutlierFracForAf: 0.2,
+  maxOutlierFracForAf: 0.15,
   /** Desacuerdo FC trazado vs oxímetro (flag auxiliar). */
   hrMismatchBpm: 12,
+  /** Desacuerdo FC aparato vs ECG (solo si SQI aceptable). */
+  deviceHrMismatchBpm: 12,
   /** Pocos RR → FC menos fiable. */
   minRrForConfidentHr: 4,
+  /** SQI mínimo para cruzar FC del aparato o sospechar FA. */
+  minSqiForDeviceCross: 0.66,
 } as const;
 
 export type AnalyzeEcgWaveOptions = {
   sampleRateHz?: number;
   oximeterHr?: number | null;
+  /** FC del byte de estado del MD100C (referencia). */
+  deviceHr?: number | null;
   /** Si true, la entrada ya pasó por cleanEcgSignal (no refiltrar). */
   alreadyPreprocessed?: boolean;
   /** Formato de la señal cruda (solo si no viene preprocesada). */
@@ -539,9 +552,28 @@ function flagLabel(flag: EcgScreenFlag): string {
       return "sospecha de irregularidad tipo FA";
     case "hr_mismatch":
       return "FC trazado ≠ pulso oxímetro";
+    case "device_hr_mismatch":
+      return "FC del aparato ≠ FC del trazado";
     case "low_confidence":
       return "FC con poca confianza (movimiento o pocos latidos)";
   }
+}
+
+function emptyScreenResult(
+  partial: Partial<EcgWaveScreenResult> &
+    Pick<EcgWaveScreenResult, "quality" | "flags" | "summaryEs">,
+): EcgWaveScreenResult {
+  return {
+    estimatedHr: null,
+    peakCount: 0,
+    disclaimerEs: ECG_SCREEN_DISCLAIMER,
+    signalQualityIndex: null,
+    leadOffFraction: 0,
+    reliableSec: 0,
+    oximeterHr: null,
+    deviceHr: null,
+    ...partial,
+  };
 }
 
 export function analyzeEcgWave(
@@ -550,6 +582,17 @@ export function analyzeEcgWave(
 ): EcgWaveScreenResult {
   const sampleRateHz = options.sampleRateHz ?? DEFAULT_SAMPLE_RATE_HZ;
   const disclaimerEs = ECG_SCREEN_DISCLAIMER;
+  const oxOpt =
+    options.oximeterHr != null && Number.isFinite(options.oximeterHr)
+      ? Math.round(options.oximeterHr)
+      : null;
+  const deviceOpt =
+    options.deviceHr != null &&
+    Number.isFinite(options.deviceHr) &&
+    options.deviceHr >= 30 &&
+    options.deviceHr <= 240
+      ? Math.round(options.deviceHr)
+      : null;
 
   // Ya limpia: los NaN (sin contacto) se conservan para no correr el tiempo.
   const samples = options.alreadyPreprocessed
@@ -563,30 +606,26 @@ export function analyzeEcgWave(
   const leadOffFraction = samples.length ? gapCount / samples.length : 0;
 
   if (samples.length < sampleRateHz * MIN_SECONDS_FOR_SCREEN) {
-    return {
+    return emptyScreenResult({
       quality: "poor",
-      estimatedHr: null,
-      peakCount: 0,
       flags: ["poor_signal"],
       summaryEs: "Trazado insuficiente para cribado — repetir medición",
-      disclaimerEs,
-      signalQualityIndex: null,
       leadOffFraction,
-    };
+      oximeterHr: oxOpt,
+      deviceHr: deviceOpt,
+    });
   }
 
   if (leadOffFraction > 0.5) {
-    return {
+    return emptyScreenResult({
       quality: "poor",
-      estimatedHr: null,
-      peakCount: 0,
       flags: ["poor_signal"],
       summaryEs:
         "Señal insuficiente — los dedos estuvieron fuera de las placas la mayor parte del tiempo. Repita: contacto firme sin apretar, brazos relajados ≥30 s",
-      disclaimerEs,
-      signalQualityIndex: null,
       leadOffFraction,
-    };
+      oximeterHr: oxOpt,
+      deviceHr: deviceOpt,
+    });
   }
 
   const peaks = detectQrs(samples, sampleRateHz);
@@ -636,16 +675,18 @@ export function analyzeEcgWave(
         : peaks.length < 4
           ? `solo ${peaks.length} latidos detectados`
           : "trazado demasiado irregular o ruidoso para FC";
-    return {
+    return emptyScreenResult({
       quality,
       estimatedHr: null,
       peakCount: peaks.length,
       flags: ["poor_signal"],
       summaryEs: `Señal insuficiente — ${why}. Repita: contacto firme sin apretar, brazos relajados ≥30 s`,
-      disclaimerEs,
       signalQualityIndex,
       leadOffFraction,
-    };
+      reliableSec,
+      oximeterHr: oxOpt,
+      deviceHr: deviceOpt,
+    });
   }
 
   const flags: EcgScreenFlag[] = [];
@@ -656,6 +697,12 @@ export function analyzeEcgWave(
     flags.push("low_confidence");
   }
 
+  const sqiOk =
+    signalQualityIndex != null &&
+    signalQualityIndex >= T.minSqiForDeviceCross &&
+    trusted &&
+    !flags.includes("low_confidence");
+
   if (rrHr.length >= 3 && estimatedHr != null) {
     if (estimatedHr < T.bradycardiaBpm) flags.push("bradycardia");
     if (estimatedHr > T.tachycardiaBpm) flags.push("tachycardia");
@@ -665,46 +712,57 @@ export function analyzeEcgWave(
     const rhythm = assessRrIrregularity(rrHr, {
       peakCount: peaks.length,
       outlierFrac,
-      lowConfidence: flags.includes("low_confidence"),
+      // Sospecha FA solo con SQI alto (cribado 1L → revisión, no diagnóstico).
+      lowConfidence: !sqiOk,
     });
     // Si oxímetro y trazado coinciden en FC normal, el “irregular” suele ser
     // artefacto del lead de dedos — no asustar al paciente.
-    const oxNow = options.oximeterHr;
     const oxAgrees =
-      oxNow != null &&
-      Number.isFinite(oxNow) &&
-      oxNow >= T.bradycardiaBpm &&
-      oxNow <= T.tachycardiaBpm &&
+      oxOpt != null &&
+      oxOpt >= T.bradycardiaBpm &&
+      oxOpt <= T.tachycardiaBpm &&
       estimatedHr >= T.bradycardiaBpm &&
       estimatedHr <= T.tachycardiaBpm &&
-      Math.abs(estimatedHr - oxNow) <= T.hrMismatchBpm;
+      Math.abs(estimatedHr - oxOpt) <= T.hrMismatchBpm;
     if (rhythm.irregular && !oxAgrees) flags.push("irregular");
-    if (rhythm.possibleAf && !oxAgrees) flags.push("possible_af");
+    if (rhythm.possibleAf && !oxAgrees && sqiOk) flags.push("possible_af");
   }
 
-  const ox = options.oximeterHr;
   if (
     estimatedHr != null &&
-    ox != null &&
-    Number.isFinite(ox) &&
-    ox >= 30 &&
-    ox <= 250 &&
-    Math.abs(estimatedHr - ox) > T.hrMismatchBpm
+    oxOpt != null &&
+    oxOpt >= 30 &&
+    oxOpt <= 250 &&
+    Math.abs(estimatedHr - oxOpt) > T.hrMismatchBpm
   ) {
     flags.push("hr_mismatch");
+  }
+
+  // Cruce con FC del aparato solo si el trazado es usable (si no, el byte miente).
+  if (
+    sqiOk &&
+    estimatedHr != null &&
+    deviceOpt != null &&
+    Math.abs(estimatedHr - deviceOpt) > T.deviceHrMismatchBpm
+  ) {
+    flags.push("device_hr_mismatch");
   }
 
   const durationSec = Math.round(samples.length / sampleRateHz);
   const parts: string[] = [];
   if (estimatedHr != null) {
-    parts.push(`Cribado: FC estimada ~${estimatedHr} lpm`);
-    parts.push(`${peaks.length} latidos · ~${durationSec} s`);
+    parts.push(`Cribado: FC ECG ~${estimatedHr} lpm`);
+    if (oxOpt != null) parts.push(`SpO₂ ${oxOpt} lpm`);
+    if (deviceOpt != null && sqiOk) parts.push(`aparato ${deviceOpt} lpm`);
+    parts.push(
+      `${peaks.length} latidos · ~${durationSec} s · SQI ${
+        signalQualityIndex != null ? signalQualityIndex.toFixed(2) : "—"
+      }`,
+    );
   } else {
-    // Sin tramo confiable el conteo de «latidos» incluiría artefactos.
     parts.push("Cribado: trazado con movimiento, sin FC confiable");
     parts.push(`~${durationSec} s`);
   }
-  // Sin FC, «poca confianza» ya quedó dicho arriba.
   const spoken = flags.filter(
     (f) => !(f === "low_confidence" && estimatedHr == null),
   );
@@ -713,7 +771,7 @@ export function analyzeEcgWave(
   } else if (estimatedHr != null) {
     parts.push(
       quality === "good"
-        ? "ritmo aparente regular"
+        ? "sin discrepancias evidentes en el cribado"
         : "trazado con ruido de movimiento",
     );
   }
@@ -730,6 +788,9 @@ export function analyzeEcgWave(
     disclaimerEs,
     signalQualityIndex,
     leadOffFraction,
+    reliableSec,
+    oximeterHr: oxOpt,
+    deviceHr: deviceOpt,
   };
 }
 
@@ -746,6 +807,7 @@ export function parseEcgFlagsCsv(raw?: string | null): EcgScreenFlag[] {
     "irregular",
     "possible_af",
     "hr_mismatch",
+    "device_hr_mismatch",
     "low_confidence",
   ]);
   return raw
