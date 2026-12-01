@@ -56,7 +56,7 @@ export const ECG_VOICE_STEPS = [
   "Encienda el MD100C_P. Si las placas están sucias, límpielas; si la piel está muy seca, humedezca un poco los dedos.",
   "Toque Leer electrocardiograma. Dedos firmes en las placas, sin apretar.",
   "Manos apoyadas, brazos relajados, sin hablar ni moverse.",
-  "Mantenga el contacto un minuto y medio; luego toque Ya terminó.",
+  "Mantenga el contacto unos 30 segundos; luego toque Ya terminó.",
 ] as const;
 
 /** Checklist táctil del manual ChoiceMMed (antes / durante la medición). */

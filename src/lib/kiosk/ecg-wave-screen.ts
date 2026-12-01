@@ -34,7 +34,7 @@ export type EcgWaveScreenResult = {
   flags: EcgScreenFlag[];
   summaryEs: string;
   disclaimerEs: string;
-  /** Correlación media latido-plantilla, 0–1 (≥ 0.66 = aceptable). */
+  /** Correlación media latido-plantilla, 0–1 (umbral kiosko electrodo seco). */
   signalQualityIndex: number | null;
   /** Fracción del trazado sin contacto (ADC saturado). */
   leadOffFraction: number;
@@ -57,7 +57,14 @@ const MIN_SECONDS_FOR_SCREEN = 3;
  * Umbral publicado de correlación media latido-plantilla para un ECG
  * utilizable (Orphanidou et al., IEEE JBHI 2015).
  */
-export const TEMPLATE_SQI_ACCEPTABLE = 0.66;
+/**
+ * Umbral SQI para ventanas “usables” en electrodo seco de dedos.
+ * Orphanidou publica 0.66; en MD100C_P las capturas quietas reales quedan
+ * ~0.49–0.57 y tumbaron mediciones con riel 0 %. Usamos 0.40.
+ */
+export const TEMPLATE_SQI_ACCEPTABLE = 0.4;
+/** Umbral estricto (literatura) para FA / cruce FC aparato. */
+export const TEMPLATE_SQI_STRICT = 0.66;
 /** Segundos recientes que mira el aviso de contacto en vivo. */
 const LIVE_ASSESS_SEC = 12;
 /**
@@ -65,18 +72,17 @@ const LIVE_ASSESS_SEC = 12;
  * Capturas reales con >20 % riel suelen traer FC de aparato absurda.
  */
 export const ECG_MAX_LEAD_OFF_FRAC = 0.2;
-/** Segundos mínimos de muestras finitas en toda la captura. */
-export const ECG_MIN_USEFUL_SEC = 30;
+/** Segundos mínimos de muestras finitas (lectura de 30 s). */
+export const ECG_MIN_USEFUL_SEC = 20;
 /**
  * Segundos mínimos de un tramo continuo con contacto. Un riel intermitente
- * puede sumar 30 s útiles a pedazos sin dejar un RR estable.
+ * puede sumar útiles a pedazos sin dejar un RR estable.
  */
 export const ECG_MIN_CONTINUOUS_USEFUL_SEC = 8;
 /**
- * Segundos mínimos de ventanas Orphanidou aceptables (SQI ≥ 0.66).
- * Sin esto se aceptaba contacto largo pero ruidoso sin morfología usable.
+ * Segundos mínimos de ventanas con SQI ≥ TEMPLATE_SQI_ACCEPTABLE.
  */
-export const ECG_MIN_RELIABLE_SEC = 8;
+export const ECG_MIN_RELIABLE_SEC = 5;
 /**
  * Solo informativo / flag `device_hr_mismatch`. NO rechaza la captura:
  * el byte de FC del MD100C miente con frecuencia aunque el contacto sea
@@ -113,7 +119,7 @@ export const ECG_SCREEN_THRESHOLDS = {
   deviceHrMismatchBpm: 12,
   /** Pocos RR → FC menos fiable. */
   minRrForConfidentHr: 4,
-  /** SQI mínimo para cruzar FC del aparato o sospechar FA. */
+  /** SQI mínimo para cruzar FC del aparato o sospechar FA (Orphanidou 0.66). */
   minSqiForDeviceCross: 0.66,
 } as const;
 
@@ -910,12 +916,6 @@ export function assessEcgCaptureAcceptability(
     reason,
   });
 
-  if (screen.quality === "poor" || screen.flags.includes("poor_signal")) {
-    return fail(screen.summaryEs || "señal insuficiente");
-  }
-  if (screen.flags.includes("low_confidence") || screen.estimatedHr == null) {
-    return fail(screen.summaryEs || "sin FC confiable");
-  }
   if (leadOffFraction > ECG_MAX_LEAD_OFF_FRAC) {
     return fail(
       `contacto interrumpido (${Math.round(leadOffFraction * 100)} % sin señal; máx. ${Math.round(ECG_MAX_LEAD_OFF_FRAC * 100)} %)`,
@@ -931,19 +931,65 @@ export function assessEcgCaptureAcceptability(
       `tramo continuo corto (~${continuousUsefulSec.toFixed(1)} s; mín. ${ECG_MIN_CONTINUOUS_USEFUL_SEC} s seguidos)`,
     );
   }
+
+  const ox = screen.oximeterHr;
+  const hasOx = ox != null && ox >= 40 && ox <= 180;
+  const sqiOk =
+    signalQualityIndex != null &&
+    signalQualityIndex >= TEMPLATE_SQI_ACCEPTABLE;
+  const hasEcgHr = screen.estimatedHr != null;
+
+  // Basura clara (mucho riel / sin latidos) sin SpO₂ de respaldo.
   if (
-    signalQualityIndex == null ||
-    signalQualityIndex < TEMPLATE_SQI_ACCEPTABLE
+    (screen.quality === "poor" || screen.flags.includes("poor_signal")) &&
+    !hasOx
   ) {
+    return fail(screen.summaryEs || "señal insuficiente");
+  }
+
+  if (!sqiOk) {
     return fail(
       `calidad de latido baja (SQI ${
         signalQualityIndex != null ? signalQualityIndex.toFixed(2) : "—"
       }; mín. ${TEMPLATE_SQI_ACCEPTABLE}) — quédese más quieto o humedezca los dedos`,
     );
   }
-  if (reliableSec < ECG_MIN_RELIABLE_SEC) {
+
+  // Electrodo seco: el detector QRS a menudo inventa picos y Orphanidou
+  // deja reliableSec=0 aunque el SQI de plantilla sea usable (~0.5).
+  // Si hay SpO₂, la FC oficial ya está; no tumbar la captura.
+  if (!hasEcgHr && !hasOx) {
+    return fail(screen.summaryEs || "sin FC confiable (ni ECG ni SpO₂)");
+  }
+
+  if (
+    !hasEcgHr &&
+    hasOx &&
+    (screen.flags.includes("low_confidence") || reliableSec < ECG_MIN_RELIABLE_SEC)
+  ) {
+    // Aceptar con FC del oxímetro; el cribado de ritmo queda en baja confianza.
+    return {
+      ok: true,
+      usefulSec,
+      continuousUsefulSec,
+      leadOffFraction,
+      signalQualityIndex,
+      reliableSec,
+      reason: null,
+    };
+  }
+
+  if (
+    screen.flags.includes("low_confidence") &&
+    !hasEcgHr &&
+    reliableSec < ECG_MIN_RELIABLE_SEC
+  ) {
+    return fail(screen.summaryEs || "sin FC confiable");
+  }
+
+  if (hasEcgHr && reliableSec < ECG_MIN_RELIABLE_SEC && !hasOx) {
     return fail(
-      `pocos tramos estables (~${reliableSec.toFixed(1)} s; mín. ${ECG_MIN_RELIABLE_SEC} s con SQI alto)`,
+      `pocos tramos estables (~${reliableSec.toFixed(1)} s; mín. ${ECG_MIN_RELIABLE_SEC} s)`,
     );
   }
 

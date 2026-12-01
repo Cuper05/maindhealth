@@ -99,7 +99,7 @@ export async function readStationEcg(
 ): Promise<StationEcgSample> {
   onProgress?.({
     message:
-      "Encienda el MD100C_P. Dedos firmes sin apretar, brazos relajados ~1.5 min.",
+      "Encienda el MD100C_P. Dedos firmes sin apretar, brazos relajados ~30 s.",
     wave: [],
   });
 
