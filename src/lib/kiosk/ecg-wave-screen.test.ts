@@ -312,45 +312,37 @@ describe("assessRrIrregularity", () => {
 });
 
 describe("assessLiveEcgContact", () => {
-  it("sin datos aún → esperando + INOP", () => {
-    const live = assessLiveEcgContact([], pre);
-    expect(live.message).toMatch(/Esperando/);
-    expect(live.inop).toBe(true);
+  it("sin datos aún → esperando", () => {
+    expect(assessLiveEcgContact([], pre).message).toMatch(/Esperando/);
   });
 
-  it("dedos fuera ahora mismo → INOP sin contacto", () => {
+  it("dedos fuera ahora mismo → sin contacto", () => {
     const sig = cleanRegular(72, 15);
     for (let i = sig.length - FS; i < sig.length; i++) sig[i] = Number.NaN;
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
-    expect(live.inop).toBe(true);
-    expect(live.message).toMatch(/No se puede analizar el ECG/);
-    expect(live.message).toMatch(/sin contacto/i);
+    expect(live.message).toMatch(/Sin contacto/);
   });
 
-  it("saturación reciente (ADC a riel) → INOP pide aflojar", () => {
+  it("saturación reciente (ADC a riel) → pide aflojar, no solo «sin contacto»", () => {
     const sig = cleanRegular(72, 15);
     // Último medio segundo: ~50 % huecos (saturación intermitente).
     for (let i = sig.length - FS; i < sig.length; i += 2) sig[i] = Number.NaN;
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
-    expect(live.inop).toBe(true);
     expect(live.message).toMatch(/satura|sin apretar/i);
   });
 
-  it("señal quieta → buena señal con FC (sin INOP)", () => {
+  it("señal quieta → buena señal con FC", () => {
     const live = assessLiveEcgContact(cleanRegular(72, 20), pre);
     expect(live.quality).toBe("good");
-    expect(live.inop).toBe(false);
     expect(live.message).toMatch(/Buena señal/);
     expect(live.message).toMatch(/FC est\. ~7[0-4] lpm/);
   });
 
-  it("movimiento → INOP, pide quietud y no muestra FC", () => {
+  it("movimiento → pide quietud y no muestra FC", () => {
     const live = assessLiveEcgContact(cleanMotion(20, 23), pre);
     expect(live.quality).not.toBe("good");
-    expect(live.inop).toBe(true);
-    expect(live.message).toMatch(/No se puede analizar el ECG/);
     expect(live.message).not.toMatch(/FC est/);
   });
 
@@ -358,9 +350,7 @@ describe("assessLiveEcgContact", () => {
     const quiet = beatsAt(regularRTimes(72, 12), 12);
     const raw = [...motionArtifact(8, 5), ...quiet].map((v) => Math.round(ADC_MID + v));
     const sig = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
-    const live = assessLiveEcgContact(sig, pre);
-    expect(live.quality).toBe("good");
-    expect(live.inop).toBe(false);
+    expect(assessLiveEcgContact(sig, pre).quality).toBe("good");
   });
 });
 

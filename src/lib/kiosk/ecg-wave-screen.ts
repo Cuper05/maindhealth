@@ -816,26 +816,11 @@ export function parseEcgFlagsCsv(raw?: string | null): EcgScreenFlag[] {
     .filter((s): s is EcgScreenFlag => allowed.has(s));
 }
 
-export type LiveEcgContactAssessment = {
-  quality: EcgWaveQuality;
-  message: string;
-  peakCount: number;
-  /**
-   * Estilo Philips/Mindray INOP («Cannot analyze ECG»): la señal reciente
-   * no es confiable. El kiosko no dibuja la onda ruidosa ni ofrece FC.
-   */
-  inop: boolean;
-  /** SQI del tramo reciente (si se pudo calcular). */
-  sqi: number | null;
-};
-
-const LIVE_INOP_PREFIX = "No se puede analizar el ECG";
-
 /** Feedback de contacto durante la captura (mensaje para el kiosko). */
 export function assessLiveEcgContact(
   samples: number[] | undefined | null,
   options: AnalyzeEcgWaveOptions = {},
-): LiveEcgContactAssessment {
+): { quality: EcgWaveQuality; message: string; peakCount: number } {
   const fs = options.sampleRateHz ?? DEFAULT_SAMPLE_RATE_HZ;
   // Solo lo reciente: el aviso debe reaccionar a lo que el paciente hace
   // ahora, no a un movimiento de hace 20 s.
@@ -844,8 +829,6 @@ export function assessLiveEcgContact(
     return {
       quality: "poor",
       peakCount: 0,
-      inop: true,
-      sqi: null,
       message: "Esperando señal… mantenga los dedos en las placas",
     };
   }
@@ -855,9 +838,7 @@ export function assessLiveEcgContact(
     return {
       quality: "poor",
       peakCount: 0,
-      inop: true,
-      sqi: null,
-      message: `${LIVE_INOP_PREFIX}: sin contacto — ponga los dedos firmes en las placas`,
+      message: "Sin contacto — ponga los dedos firmes en las placas",
     };
   }
   // Muchos huecos recientes = el ADC se pega al riel (apretar de más o
@@ -869,45 +850,33 @@ export function assessLiveEcgContact(
     return {
       quality: "poor",
       peakCount: 0,
-      inop: true,
-      sqi: null,
-      message: `${LIVE_INOP_PREFIX}: el sensor se satura — firme sin apretar; manos apoyadas`,
+      message:
+        "El sensor se satura — contacto firme sin apretar; manos apoyadas y relajadas",
     };
   }
   const r = analyzeEcgWave(pts, {
     ...options,
     alreadyPreprocessed: options.alreadyPreprocessed ?? true,
   });
-  const sqi = r.signalQualityIndex;
+  const hrTip =
+    r.estimatedHr != null ? ` · FC est. ~${r.estimatedHr} lpm` : "";
   if (r.quality === "poor") {
     const tip =
       r.peakCount < 2
-        ? "poco contacto o mucho movimiento — recoloque los dedos y quédese quieto"
-        : "pocos latidos confiables — mantenga los dedos firmes sin apretar";
-    return {
-      quality: "poor",
-      peakCount: r.peakCount,
-      inop: true,
-      sqi,
-      message: `${LIVE_INOP_PREFIX}: ${tip}`,
-    };
+        ? "Poco contacto o mucho movimiento — recoloque los dedos y no se mueva"
+        : "Pocos latidos aún — mantenga los dedos firmes sin apretar";
+    return { quality: "poor", peakCount: r.peakCount, message: `${tip}${hrTip}` };
   }
   if (r.quality === "fair") {
     return {
       quality: "fair",
       peakCount: r.peakCount,
-      inop: true,
-      sqi,
-      message: `${LIVE_INOP_PREFIX}: ruido de movimiento — no hable, afloje y no tense las manos`,
+      message: `Hay ruido de contacto/movimiento — afloje un poco, no hable y no tense las manos${hrTip}`,
     };
   }
-  const hrTip =
-    r.estimatedHr != null ? ` · FC est. ~${r.estimatedHr} lpm` : "";
   return {
     quality: "good",
     peakCount: r.peakCount,
-    inop: false,
-    sqi,
     message: `Buena señal — siga así hasta terminar${hrTip}`,
   };
 }
