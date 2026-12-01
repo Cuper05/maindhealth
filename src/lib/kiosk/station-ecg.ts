@@ -66,7 +66,7 @@ export async function readStationEcg(
             : undefined;
         onProgress?.({
           message: data.message,
-          wave: prepareWaveForDisplay(raw, 5400, rate),
+          wave: prepareWaveForDisplay(raw, 12000, rate),
           phase: data.phase,
           sampleRateHz: rate,
         });
@@ -109,7 +109,7 @@ export async function readStationEcg(
       data.sampleRateHz < 200
         ? data.sampleRateHz
         : undefined;
-    const wave = prepareWaveForDisplay(raw, 5400, rate);
+    const wave = prepareWaveForDisplay(raw, 12000, rate);
     onProgress?.({ message: rhythm, wave, sampleRateHz: rate });
     return {
       rhythm,
@@ -140,11 +140,11 @@ export async function readStationEcg(
 
 /**
  * Tubería de display/cribado: strip ~34 + IIR clínico (señal real limpia).
- * maxPoints ~5400 cubre ~1.5 min @ 60 Hz.
+ * maxPoints ~12000 cubre ~1.5 min @ ~125 Hz (decode MD100C_P correcto).
  */
 export function prepareWaveForDisplay(
   raw: number[],
-  maxPoints = 5400,
+  maxPoints = 12000,
   sampleRateHz?: number,
 ): number[] {
   const pts = preprocessEcgWave(raw, { sampleRateHz });

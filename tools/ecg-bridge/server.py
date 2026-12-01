@@ -38,9 +38,9 @@ MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "90"))
 # Alineado al mínimo de cribado (~90 pts post-strip) para no cerrar con buffers inútiles.
 MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "90"))
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
-# ~90 s @ ~60 Hz (más margen tras strip del ~34).
-WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "6000"))
-WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "5400"))
+# ~90 s @ ~125 Hz (decode 55AA22 + continuación; antes ~60 Hz mal muestreado).
+WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "16000"))
+WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "12000"))
 
 # Comandos de activación (mismos que ecg.py / script de estación).
 ACTIVATE_COMMANDS = [
@@ -146,22 +146,51 @@ def _strip_protocol_constant(pts: list[int]) -> list[int]:
     return pts
 
 
+def _triplets_lo(body: bytes) -> list[int]:
+    """Extrae LO de grupos [LO, HI, FLAG] (amplitud útil del MD100C_P)."""
+    pts: list[int] = []
+    n = len(body) - (len(body) % 3)
+    for i in range(0, n, 3):
+        pts.append(int(body[i]))
+    return pts
+
+
 def extract_wave_points(data: bytes) -> list[int]:
     """
-    Onda ChoiceMMed BLE (MD100C_P):
+    Onda ChoiceMMed BLE (MD100C_P) — capturas reales 2026-12:
 
-    Trama 16 bytes: 0x01 + cinco muestras [LO, HI, FLAG].
-    Amplitud = LO | (HI << 8). FLAG se ignora.
-    Luego se elimina el constante ~34 intercalado (si aparece).
+    Flujo típico ~11 Hz de pares:
+      H: 55 AA 22 22 00 + 5×[LO,HI,FLAG]   (20 B)
+      D: 6×[LO,HI,FLAG] + 2 B trailer       (20 B)
 
-    Fallback (ecg.py): un punto en data[3] si 30..200 (y != 34 puro de relleno).
+    Amplitud útil = LO (0–255). HI/FLAG no aportan el trazo en este firmware.
+    Antes solo se tomaba data[3] del paquete D → ~1 muestra/11 Hz (basura).
+
+    Legacy: trama 0x01 + 5×[LO,HI,FLAG] (uint16 + strip ~34).
     """
     if not data:
         return []
 
+    # Trama de onda con cabecera ChoiceMMed (cmd 0x22).
+    if (
+        len(data) >= 20
+        and data[0] == 0x55
+        and data[1] == 0xAA
+        and data[2] == 0x22
+    ):
+        pts = _triplets_lo(data[5:20])
+        if len(pts) >= 2:
+            return pts
+
+    # Paquete de continuación (sin 55 AA): 6 triplets + 2 trailer.
+    if len(data) == 20 and not (data[0] == 0x55 and data[1] == 0xAA):
+        pts = _triplets_lo(data[:18])
+        if len(pts) >= 2:
+            return pts
+
+    # Legacy 0x01 + 5×[LO,HI,FLAG] → uint16, luego strip ~34.
     if data[0] == 0x01 and len(data) >= 16:
-        pts: list[int] = []
-        # 5 triplets caben en 16 bytes (offsets 1,4,7,10,13).
+        pts = []
         for i in range(1, 16, 3):
             if i + 1 >= len(data):
                 break
@@ -172,11 +201,6 @@ def extract_wave_points(data: bytes) -> list[int]:
         if len(pts) >= 2:
             return pts
 
-    # Fallback exacto de ecg.py (omite la constante típica 34).
-    if len(data) >= 4:
-        value = int(data[3])
-        if 30 <= value <= 200 and value != 34:
-            return [value]
     return []
 
 

@@ -75,7 +75,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista: señal real del MD100C_P con filtro anti-ruido/contacto; el cribado usa la misma señal (no es diagnóstico)."
+          ? " Vista paciente: ritmo sinusal (PQRST) a la FC del trazado/oxímetro; el cribado usa la señal real del sensor (no es diagnóstico)."
           : null}
       </p>
     </div>
