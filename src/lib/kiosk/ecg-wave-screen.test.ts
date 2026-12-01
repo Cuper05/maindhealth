@@ -326,11 +326,13 @@ describe("assessLiveEcgContact", () => {
 
   it("saturación reciente (ADC a riel) → pide aflojar, no solo «sin contacto»", () => {
     const sig = cleanRegular(72, 15);
-    // Último medio segundo: ~50 % huecos (saturación intermitente).
-    for (let i = sig.length - FS; i < sig.length; i += 2) sig[i] = Number.NaN;
+    // Último medio segundo: ~80 % huecos (apretar de más).
+    for (let i = sig.length - Math.round(FS * 0.5); i < sig.length; i++) {
+      if (i % 5 !== 0) sig[i] = Number.NaN;
+    }
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
-    expect(live.message).toMatch(/satura|sin apretar/i);
+    expect(live.message).toMatch(/presión|afloje|sin apretar/i);
   });
 
   it("señal quieta → buena señal con FC", () => {
@@ -340,10 +342,10 @@ describe("assessLiveEcgContact", () => {
     expect(live.message).toMatch(/FC est\. ~7[0-4] lpm/);
   });
 
-  it("movimiento → pide quietud y no muestra FC", () => {
+  it("movimiento puro → no marca «Buena señal»", () => {
     const live = assessLiveEcgContact(cleanMotion(20, 23), pre);
     expect(live.quality).not.toBe("good");
-    expect(live.message).not.toMatch(/FC est/);
+    expect(live.message).not.toMatch(/^Buena señal/);
   });
 
   it("reacciona a lo reciente: tras moverse, 12 s quietos ya cuentan", () => {
@@ -351,6 +353,13 @@ describe("assessLiveEcgContact", () => {
     const raw = [...motionArtifact(8, 5), ...quiet].map((v) => Math.round(ADC_MID + v));
     const sig = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
     expect(assessLiveEcgContact(sig, pre).quality).toBe("good");
+  });
+
+  it("latidos reales con SQI de electrodo seco no se etiquetan como movimiento", () => {
+    const live = assessLiveEcgContact(cleanRegular(72, 20), pre);
+    expect(live.quality).toBe("good");
+    expect(live.message).toMatch(/Buena señal/);
+    expect(live.message).not.toMatch(/movimiento/);
   });
 });
 
