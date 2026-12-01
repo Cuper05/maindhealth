@@ -247,6 +247,13 @@ export function buildSinusRhythmWave(
 
 export type DisplayPeak = { index: number; amp: number };
 
+function medianOf(xs: number[]): number {
+  if (!xs.length) return 0;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m]! : (s[m - 1]! + s[m]!) / 2;
+}
+
 /** Picos R reales del trazado (índice + amplitud centrada; polaridad auto). */
 export function findRealRPeaks(
   samples: number[],
@@ -273,8 +280,9 @@ export function findRealRPeaks(
   if (positives.length < 8) return { peaks: [], baseline };
 
   const sorted = [...positives].sort((a, b) => a - b);
-  const thr = sorted[Math.floor(sorted.length * 0.8)]! * 0.45;
-  const minDist = Math.max(8, Math.round(sampleRate * 0.3));
+  // Umbral más estricto: menos picos falsos del lead de dedos.
+  const thr = sorted[Math.floor(sorted.length * 0.85)]! * 0.55;
+  const minDist = Math.max(8, Math.round(sampleRate * 0.32));
 
   const candidates: DisplayPeak[] = [];
   for (let i = 2; i < centered.length - 2; i++) {
@@ -297,7 +305,45 @@ export function findRealRPeaks(
     }
   }
   chosen.sort((a, b) => a.index - b.index);
-  return { peaks: chosen, baseline };
+  return { peaks: refinePeaksByMedianRr(chosen, sampleRate), baseline };
+}
+
+/** Quita picos demasiado juntos / RR absurdos respecto a la mediana. */
+function refinePeaksByMedianRr(
+  peaks: DisplayPeak[],
+  sampleRate: number,
+): DisplayPeak[] {
+  if (peaks.length < 4) return peaks;
+  const rrs: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    rrs.push((peaks[i]!.index - peaks[i - 1]!.index) / sampleRate);
+  }
+  const med = medianOf(rrs.filter((x) => x > 0.28 && x < 2.0));
+  if (!(med > 0.35 && med < 1.6)) return peaks;
+
+  const out: DisplayPeak[] = [peaks[0]!];
+  for (let i = 1; i < peaks.length; i++) {
+    const rr = (peaks[i]!.index - out[out.length - 1]!.index) / sampleRate;
+    if (rr < med * 0.55) continue; // pico falso pegado
+    out.push(peaks[i]!);
+  }
+  return out;
+}
+
+function hrFromPeaks(
+  peaks: DisplayPeak[],
+  sampleRate: number,
+): number | null {
+  if (peaks.length < 3) return null;
+  const rrs: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    const rr = (peaks[i]!.index - peaks[i - 1]!.index) / sampleRate;
+    if (rr > 0.28 && rr < 2.0) rrs.push(rr);
+  }
+  if (rrs.length < 2) return null;
+  const med = medianOf(rrs);
+  if (!(med > 0.28 && med < 2.0)) return null;
+  return Math.round(60 / med);
 }
 
 /** Estimación rápida de FC por picos reales. */
@@ -306,21 +352,28 @@ export function estimateHrForDisplay(
   sampleRate = 60,
 ): number | null {
   const { peaks } = findRealRPeaks(samples, sampleRate);
-  if (peaks.length < 3) return null;
-  const rrs: number[] = [];
-  for (let i = 1; i < peaks.length; i++) {
-    rrs.push((peaks[i]!.index - peaks[i - 1]!.index) / sampleRate);
+  return hrFromPeaks(peaks, sampleRate);
+}
+
+function paintEcgsynBeatAt(
+  out: number[],
+  sampleRate: number,
+  tR: number,
+  rrSec: number,
+  ampScale: number,
+) {
+  const n = out.length;
+  const i0 = Math.max(0, Math.floor((tR - 0.4 * rrSec) * sampleRate));
+  const i1 = Math.min(n - 1, Math.ceil((tR + 0.6 * rrSec) * sampleRate));
+  for (let i = i0; i <= i1; i++) {
+    const t = i / sampleRate;
+    out[i] =
+      (out[i] ?? 0) + ecgsynBeatDelta(t, tR, rrSec, ampScale, sampleRate);
   }
-  rrs.sort((a, b) => a - b);
-  const med = rrs[Math.floor(rrs.length / 2)]!;
-  if (!(med > 0.28 && med < 2.0)) return null;
-  return Math.round(60 / med);
 }
 
 /**
- * Tira paciente (~9 s, como la lámina de ritmo sinusal):
- * morfología PQRST limpia a la FC indicada. NO usa picos del lead de dedos
- * (eran ruido → latidos irregulares que no cuadraban con la FC).
+ * Tira paciente regular (fallback / demo) a una FC dada.
  */
 export function buildPatientSinusStrip(opts?: {
   bpm?: number | null;
@@ -335,8 +388,7 @@ export function buildPatientSinusStrip(opts?: {
 }
 
 /**
- * Barrido vivo: ventana fija que AVANZA con elapsedSec.
- * (Antes se crecía la tira hasta 30 s y luego se congelaba el canvas.)
+ * Barrido vivo regular (fallback si aún no hay R detectables).
  */
 export function buildPatientSinusLive(opts: {
   bpm?: number | null;
@@ -360,24 +412,83 @@ export function buildPatientSinusLive(opts: {
   return out;
 }
 
+export type MeasuredSinusOpts = {
+  sampleRateHz?: number;
+  fallbackBpm?: number | null;
+  /** Ventana al final del trazado (vivo / tira corta). */
+  windowSec?: number;
+  displayHz?: number;
+};
+
 /**
- * Vista paciente educativa.
- * - Prioridad FC: fallbackBpm (oxímetro / FC estimada mostrada en UI).
- * - Tira fija ~9 s @ 100 Hz para que el downsample del canvas no mate el QRS.
- * El cribado clínico sigue usando la onda real filtrada.
+ * Vista paciente: morfología PQRST limpia anclada a los R reales del sensor.
+ * - Timing / irregularidad = medición real.
+ * - Forma de onda = sinusal educativa (no el ruido del lead de dedos).
+ * Si hay pocos R, cae a ritmo regular con la FC medida/oxímetro.
+ */
+export function buildMeasuredSinusWave(
+  raw: number[],
+  opts: MeasuredSinusOpts = {},
+): number[] {
+  const sensorFs = sanitizeEcgSampleRateHz(opts.sampleRateHz, 125);
+  const displayFs = opts.displayHz ?? PATIENT_SINUS_DISPLAY_HZ;
+  const finite = raw.filter((n) => Number.isFinite(n));
+  if (!finite.length) return [];
+
+  let pts = stripProtocolConstant(finite);
+  const windowSec = opts.windowSec;
+  if (windowSec && windowSec > 0 && pts.length > sensorFs * windowSec) {
+    pts = pts.slice(-Math.round(sensorFs * windowSec));
+  }
+
+  const { peaks } = findRealRPeaks(pts, sensorFs);
+  const measuredHr = hrFromPeaks(peaks, sensorFs);
+  const bpm = clampDisplayBpm(opts.fallbackBpm ?? measuredHr ?? 72);
+
+  const durationSec = pts.length / Math.max(1, sensorFs);
+  const outSec = Math.max(2, windowSec ?? Math.min(9, Math.max(4, durationSec)));
+  const nOut = Math.max(120, Math.round(displayFs * outSec));
+
+  if (peaks.length < 2) {
+    const elapsed = finite.length / Math.max(1, sensorFs);
+    return buildPatientSinusLive({
+      bpm,
+      elapsedSec: elapsed,
+      windowSec: outSec,
+      sampleRateHz: displayFs,
+    });
+  }
+
+  const base = 512;
+  const out = Array.from({ length: nOut }, () => base);
+  const rrs: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    rrs.push((peaks[i]!.index - peaks[i - 1]!.index) / sensorFs);
+  }
+  const medRr = rrs.length ? medianOf(rrs) : 60 / bpm;
+
+  for (let i = 0; i < peaks.length; i++) {
+    const peak = peaks[i]!;
+    const tR = peak.index / sensorFs;
+    const rr =
+      i === 0 ? medRr : Math.min(1.5, Math.max(0.45, rrs[i - 1]!));
+    paintEcgsynBeatAt(out, displayFs, tR, rr, 1);
+  }
+  return out.map((v) => Math.round(v));
+}
+
+/**
+ * Compat: tira educativa. Prefiere R reales; si no, FC de respaldo.
  */
 export function buildDisplaySinusFromSamples(
   raw: number[],
   opts?: { sampleRateHz?: number; fallbackBpm?: number | null },
 ): number[] {
-  const sensorFs = sanitizeEcgSampleRateHz(opts?.sampleRateHz, 60);
-  const finite = raw.filter((n) => Number.isFinite(n));
-  const fromSensor =
-    finite.length >= Math.max(40, sensorFs)
-      ? estimateHrForDisplay(stripProtocolConstant(finite), sensorFs)
-      : null;
-  const bpm = clampDisplayBpm(opts?.fallbackBpm ?? fromSensor ?? 72);
-  return buildPatientSinusStrip({ bpm, seconds: 9 });
+  return buildMeasuredSinusWave(raw, {
+    sampleRateHz: opts?.sampleRateHz,
+    fallbackBpm: opts?.fallbackBpm,
+    windowSec: 9,
+  });
 }
 
 /** Alias demo / simulación kiosko. */

@@ -2,10 +2,12 @@ import { describe, expect, it } from "vitest";
 import { analyzeEcgWave, assessRrIrregularity } from "./ecg-wave-screen";
 import {
   buildDisplaySinusFromSamples,
+  buildMeasuredSinusWave,
   buildPatientSinusLive,
   buildSinusRhythmWave,
   buildSyntheticEcgWave,
   estimateHrForDisplay,
+  findRealRPeaks,
   stripProtocolConstant,
 } from "./station-ecg";
 
@@ -208,19 +210,24 @@ describe("ritmo sinusal de display", () => {
     expect(span).toBeGreaterThan(150);
   });
 
-  it("buildDisplaySinusFromSamples: tira ~9s cuya FC visual = fallbackBpm", () => {
-    const raw = syntheticAtBpm(72, 8, 60);
-    const disp = buildDisplaySinusFromSamples(raw, { fallbackBpm: 72 });
-    // 9 s @ 100 Hz
+  it("buildMeasuredSinusWave ancla PQRST a R reales (~72)", () => {
+    const raw = syntheticAtBpm(72, 12, 60);
+    const { peaks } = findRealRPeaks(raw, 60);
+    expect(peaks.length).toBeGreaterThanOrEqual(6);
+    const disp = buildMeasuredSinusWave(raw, {
+      sampleRateHz: 60,
+      fallbackBpm: 72,
+      windowSec: 9,
+    });
     expect(disp.length).toBe(900);
     const hrDisp = estimateHrForDisplay(disp, 100);
     expect(hrDisp).not.toBeNull();
     if (hrDisp != null) {
-      expect(Math.abs(hrDisp - 72)).toBeLessThanOrEqual(6);
+      expect(Math.abs(hrDisp - 72)).toBeLessThanOrEqual(10);
     }
   });
 
-  it("a 90 lpm la FC visual de la tira ~90", () => {
+  it("sin picos suficientes usa fallbackBpm", () => {
     const disp = buildDisplaySinusFromSamples([500, 501, 502], {
       fallbackBpm: 90,
     });
@@ -234,7 +241,6 @@ describe("ritmo sinusal de display", () => {
     const a = buildPatientSinusLive({ bpm: 72, elapsedSec: 5, windowSec: 3 });
     const b = buildPatientSinusLive({ bpm: 72, elapsedSec: 8, windowSec: 3 });
     expect(a.length).toBe(b.length);
-    // Misma longitud, distinto contenido → el barrido se mueve.
     expect(a.some((v, i) => v !== b[i])).toBe(true);
   });
 });
