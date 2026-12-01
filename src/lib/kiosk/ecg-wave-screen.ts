@@ -62,9 +62,9 @@ export const TEMPLATE_SQI_ACCEPTABLE = 0.66;
 const LIVE_ASSESS_SEC = 12;
 /**
  * Fracción máxima de lead-off (NaN) aceptable en la medición completa.
- * Por encima → rechazo INOP (capturas con ~40 % riel no sirven).
+ * Capturas reales con >20 % riel suelen traer FC de aparato absurda.
  */
-export const ECG_MAX_LEAD_OFF_FRAC = 0.25;
+export const ECG_MAX_LEAD_OFF_FRAC = 0.2;
 /** Segundos mínimos de muestras finitas en toda la captura. */
 export const ECG_MIN_USEFUL_SEC = 30;
 /**
@@ -72,6 +72,17 @@ export const ECG_MIN_USEFUL_SEC = 30;
  * puede sumar 30 s útiles a pedazos sin dejar un RR estable.
  */
 export const ECG_MIN_CONTINUOUS_USEFUL_SEC = 8;
+/**
+ * Segundos mínimos de ventanas Orphanidou aceptables (SQI ≥ 0.66).
+ * Sin esto se aceptaba contacto largo pero ruidoso sin morfología usable.
+ */
+export const ECG_MIN_RELIABLE_SEC = 8;
+/**
+ * Si el byte de FC del MD100C y el oxímetro discrepan tanto, el contacto
+ * estaba mal (en capturas limpias coinciden ± unos lpm; en ruinosas el
+ * aparato reporta 140–185 con SpO₂ ~70).
+ */
+export const ECG_DEVICE_OX_MAX_DIFF_BPM = 30;
 
 /**
  * Protocolos de cribado sobre la onda (adulto en reposo, lead de dedos).
@@ -853,18 +864,31 @@ export type EcgAcceptability = {
   usefulSec: number;
   continuousUsefulSec: number;
   leadOffFraction: number;
+  /** SQI Orphanidou de la mejor ventana (si se calculó). */
+  signalQualityIndex: number | null;
+  /** Segundos de ventanas aceptables. */
+  reliableSec: number;
   reason: string | null;
 };
 
 /**
- * Criterios duros de aceptación post-captura (además del cribado SQI/FC).
- * Evita guardar trazos con riel alto o contacto a pedazos.
+ * Criterios duros de aceptación post-captura (paso 1 kiosko).
+ * Rechaza riel alto, SQI bajo, pocos tramos confiables o FC de aparato
+ * absurda vs SpO₂ — no guardar basura como «ECG done».
  */
 export function assessEcgCaptureAcceptability(
   samples: number[] | undefined | null,
   screen: Pick<
     EcgWaveScreenResult,
-    "quality" | "flags" | "estimatedHr" | "leadOffFraction" | "summaryEs"
+    | "quality"
+    | "flags"
+    | "estimatedHr"
+    | "leadOffFraction"
+    | "summaryEs"
+    | "signalQualityIndex"
+    | "reliableSec"
+    | "deviceHr"
+    | "oximeterHr"
   >,
   sampleRateHz = DEFAULT_SAMPLE_RATE_HZ,
 ): EcgAcceptability {
@@ -873,57 +897,77 @@ export function assessEcgCaptureAcceptability(
     pts.filter((v) => Number.isFinite(v)).length / Math.max(1, sampleRateHz);
   const continuousUsefulSec = longestFiniteRunSec(pts, sampleRateHz);
   const leadOffFraction = screen.leadOffFraction;
+  const signalQualityIndex = screen.signalQualityIndex ?? null;
+  const reliableSec = screen.reliableSec ?? 0;
+
+  const fail = (reason: string): EcgAcceptability => ({
+    ok: false,
+    usefulSec,
+    continuousUsefulSec,
+    leadOffFraction,
+    signalQualityIndex,
+    reliableSec,
+    reason,
+  });
 
   if (screen.quality === "poor" || screen.flags.includes("poor_signal")) {
-    return {
-      ok: false,
-      usefulSec,
-      continuousUsefulSec,
-      leadOffFraction,
-      reason: screen.summaryEs || "señal insuficiente",
-    };
+    return fail(screen.summaryEs || "señal insuficiente");
   }
   if (screen.flags.includes("low_confidence") || screen.estimatedHr == null) {
-    return {
-      ok: false,
-      usefulSec,
-      continuousUsefulSec,
-      leadOffFraction,
-      reason: screen.summaryEs || "sin FC confiable",
-    };
+    return fail(screen.summaryEs || "sin FC confiable");
   }
   if (leadOffFraction > ECG_MAX_LEAD_OFF_FRAC) {
-    return {
-      ok: false,
-      usefulSec,
-      continuousUsefulSec,
-      leadOffFraction,
-      reason: `contacto interrumpido (${Math.round(leadOffFraction * 100)} % sin señal)`,
-    };
+    return fail(
+      `contacto interrumpido (${Math.round(leadOffFraction * 100)} % sin señal; máx. ${Math.round(ECG_MAX_LEAD_OFF_FRAC * 100)} %)`,
+    );
   }
   if (usefulSec < ECG_MIN_USEFUL_SEC) {
-    return {
-      ok: false,
-      usefulSec,
-      continuousUsefulSec,
-      leadOffFraction,
-      reason: `solo ~${usefulSec.toFixed(0)} s con contacto (mín. ${ECG_MIN_USEFUL_SEC} s)`,
-    };
+    return fail(
+      `solo ~${usefulSec.toFixed(0)} s con contacto (mín. ${ECG_MIN_USEFUL_SEC} s)`,
+    );
   }
   if (continuousUsefulSec < ECG_MIN_CONTINUOUS_USEFUL_SEC) {
-    return {
-      ok: false,
-      usefulSec,
-      continuousUsefulSec,
-      leadOffFraction,
-      reason: `tramo continuo corto (~${continuousUsefulSec.toFixed(1)} s; mín. ${ECG_MIN_CONTINUOUS_USEFUL_SEC} s seguidos)`,
-    };
+    return fail(
+      `tramo continuo corto (~${continuousUsefulSec.toFixed(1)} s; mín. ${ECG_MIN_CONTINUOUS_USEFUL_SEC} s seguidos)`,
+    );
   }
+  if (
+    signalQualityIndex == null ||
+    signalQualityIndex < TEMPLATE_SQI_ACCEPTABLE
+  ) {
+    return fail(
+      `calidad de latido baja (SQI ${
+        signalQualityIndex != null ? signalQualityIndex.toFixed(2) : "—"
+      }; mín. ${TEMPLATE_SQI_ACCEPTABLE}) — quédese más quieto o humedezca los dedos`,
+    );
+  }
+  if (reliableSec < ECG_MIN_RELIABLE_SEC) {
+    return fail(
+      `pocos tramos estables (~${reliableSec.toFixed(1)} s; mín. ${ECG_MIN_RELIABLE_SEC} s con SQI alto)`,
+    );
+  }
+
+  const ox = screen.oximeterHr;
+  const device = screen.deviceHr;
+  if (
+    ox != null &&
+    device != null &&
+    ox >= 40 &&
+    ox <= 140 &&
+    Math.abs(device - ox) > ECG_DEVICE_OX_MAX_DIFF_BPM
+  ) {
+    return fail(
+      `contacto inestable: FC del aparato ${device} lpm vs SpO₂ ${ox} lpm (máx. ±${ECG_DEVICE_OX_MAX_DIFF_BPM})`,
+    );
+  }
+
   return {
     ok: true,
     usefulSec,
     continuousUsefulSec,
     leadOffFraction,
+    signalQualityIndex,
+    reliableSec,
     reason: null,
   };
 }
