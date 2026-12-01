@@ -389,7 +389,7 @@ export function PatientKioskWizard() {
     if (Number.isFinite(est) && est > 0) return est;
     return 72;
   }, [vitalsDraft.heartRate, vitalsDraft.ecgEstimatedHr]);
-  /** En vivo: onda reconstruida con los R/RR que van saliendo. */
+  /** En vivo: últimos segundos de la señal limpia del sensor. */
   const ecgLiveDisplay = useMemo(() => {
     if (!ecgCapturing || ecgWave.length === 0) return [] as number[];
     return buildLiveMeasuredRhythmWave(ecgWave, {
@@ -398,10 +398,15 @@ export function PatientKioskWizard() {
       fallbackBpm: ecgFallbackBpm,
     }).samples;
   }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
-  /** Tira final: ritmo reconstruido a partir de latidos/RR medidos. */
+  /** Tira final: señal limpia (o promedio de latidos reales si SQI alto). */
   const ecgStripDisplay = useMemo(() => {
     if (ecgCapturing || ecgWave.length === 0) {
-      return { samples: [] as number[], mode: "paced" as const, beatCount: 0, displayBpm: 72 };
+      return {
+        samples: [] as number[],
+        mode: "measured" as const,
+        beatCount: 0,
+        displayBpm: 72,
+      };
     }
     return buildMeasuredRhythmWave(ecgWave, {
       sampleRateHz: ecgSampleRateHz,
@@ -1678,14 +1683,21 @@ export function PatientKioskWizard() {
         alreadyPreprocessed: true,
       });
 
-      // No aceptar trazados poor: obligar a repetir.
-      if (
+      const usefulSec =
+        wave.filter((v) => Number.isFinite(v)).length / sample.sampleRateHz;
+      const unreliable =
         screen.quality === "poor" ||
-        screen.flags.includes("poor_signal")
-      ) {
-        const msg =
-          screen.summaryEs ||
-          "Señal insuficiente — repita con dedos firmes en las placas ~1.5 min.";
+        screen.flags.includes("poor_signal") ||
+        screen.flags.includes("low_confidence") ||
+        screen.estimatedHr == null ||
+        screen.leadOffFraction > 0.25 ||
+        usefulSec < 30;
+      if (unreliable) {
+        const tip =
+          "Repita: dedos firmes sin apretar, brazos relajados ≥30 s; si la piel está seca, humedezca. Tras Lead-off, vuelva a medir.";
+        const msg = screen.summaryEs
+          ? `${screen.summaryEs}. ${tip}`
+          : `Señal no confiable. ${tip}`;
         setEcgStatusMsg(msg);
         setError(msg);
         setDeviceStatus("retry");
@@ -3214,7 +3226,7 @@ export function PatientKioskWizard() {
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
           capturingLabel="Ya terminó"
-          captureHelp="Encienda el MD100C_P. Dedos en las placas con contacto firme pero sin apretar; manos apoyadas y relajadas, sin hablar. ~1.5 min (o Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
+          captureHelp="Encienda el MD100C_P. Dedos firmes sin apretar; brazos/manos relajados, sin hablar. Si la piel está muy seca, humedezca un poco. Ideal ~1.5 min (mín. ~30 s con contacto; luego Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
           capturing={ecgCapturing}
           captureCanConfirm
           hideGuideWhenReading
@@ -3227,7 +3239,7 @@ export function PatientKioskWizard() {
                 sampleRateHz={ecgSampleRateHz}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG en vivo · ritmo a partir de la medición"
+                label="ECG en vivo · señal del sensor"
                 variant="paper"
               />
             ) : undefined
@@ -3251,12 +3263,14 @@ export function PatientKioskWizard() {
                     label={
                       ecgIsDemo
                         ? "DEMO · onda simulada (no es del paciente)"
-                        : "ECG · ritmo a partir de latidos medidos"
+                        : "ECG · trazado del sensor limpio"
                     }
                     caption={
                       ecgStripDisplay.mode === "ensemble"
-                        ? `Promedio de ${ecgStripDisplay.beatCount} latidos · ~${ecgStripDisplay.displayBpm} lpm`
-                        : `Ritmo medido ~${ecgStripDisplay.displayBpm} lpm`
+                        ? `Promedio de ${ecgStripDisplay.beatCount} latidos reales · ~${ecgStripDisplay.displayBpm} lpm`
+                        : ecgStripDisplay.displayBpm
+                          ? `Señal medida · ~${ecgStripDisplay.displayBpm} lpm`
+                          : "Señal medida"
                     }
                     variant="paper"
                   />

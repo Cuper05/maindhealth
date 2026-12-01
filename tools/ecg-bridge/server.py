@@ -19,11 +19,13 @@ Protocolo de onda (verificado contra capturas reales, 2026-12):
   penúltimo, módulo 256.
   Las muestras van empaquetadas a 12 bits, dos por cada 3 bytes:
     A = (b0 << 4) | (b1 >> 4)        B = ((b1 & 0x0F) << 8) | b2
-  → 22 muestras por trama = 250 Hz (la ficha del fabricante dice 250 Hz).
+  → 22 muestras por trama ≈ 250 Hz en el stream BLE (medido 249–252 Hz).
+  El manual MD100C/Pro cita ADC interno 500 Hz; la onda por BLE llega a ~250 Hz.
+  Banda del fabricante: 0.67–40 Hz (coincide con la limpieza del kiosko).
   Rieles del ADC (dedos fuera de las placas): 728 y 3368.
   Sin contacto el aparato manda 55 AA 24 02 00 01 01 28 y deja de transmitir
-  onda; al volver manda 55 AA 24 02 00 00 01 27 y reanuda. El tiempo en pausa
-  se rellena con ceros para conservar el eje de tiempo.
+  onda; al volver manda 55 AA 24 02 00 00 01 27 y reanuda. Todo hueco de
+  tiempo (pausa o trama perdida) se rellena con ceros para no comprimir RR.
 """
 
 from __future__ import annotations
@@ -47,22 +49,24 @@ TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip
 READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "240000"))
 # Segundos de captura desde que arranca la medición (1.5 min).
 MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "90"))
-# Tasa de muestreo del MD100C_P (fabricante: 250 Hz; medida en capturas: 250.1).
+# Tasa del stream BLE (manual ADC 500 Hz; BLE medido ≈250 Hz en capturas).
 SAMPLE_RATE_HZ = float(os.environ.get("ECG_SAMPLE_RATE_HZ", "250"))
 # Las muestras son cuentas crudas del ADC de 12 bits.
 WAVE_FORMAT = "adc12"
-ADC_RAIL_LOW = 736
-ADC_RAIL_HIGH = 3360
-# Sin contacto el aparato deja de transmitir (avisa con 55 AA 24 02 00 01).
-# Faltante acumulado a partir del cual se inserta el hueco en la onda (el
-# jitter de BLE medido en capturas limpias llega a ~0.26 s).
-GAP_FILL_SEC = 0.5
-# Faltante a partir del cual /progress avisa «sin contacto» en vivo.
-STREAM_PAUSE_SEC = 1.0
+# Rieles observados con dedos fuera (capturas reales).
+ADC_RAIL_LOW = 728
+ADC_RAIL_HIGH = 3368
+# Rellenar CUALQUIER hueco de reloj (≥1 muestra): si no, RR se comprime.
+GAP_FILL_MIN_SAMPLES = 1
+# Aviso «sin contacto» en /progress (alineado al lead-off del kiosko ~0.4 s).
+STREAM_PAUSE_SEC = 0.4
 # Valor con el que se marca el tiempo en pausa: por debajo del riel del ADC.
 PAUSE_SAMPLE = 0
-# Mínimo para aceptar un trazado: ~5 s de señal.
-MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "1250"))
+# Mínimo útil ≈ registro de 30 s del manual MD100C (no-riel + total).
+MIN_USEFUL_SEC = float(os.environ.get("ECG_MIN_USEFUL_SEC", "30"))
+MIN_WAVE_POINTS = int(
+    os.environ.get("ECG_MIN_WAVE_POINTS", str(int(MIN_USEFUL_SEC * SAMPLE_RATE_HZ)))
+)
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
 # 120 s @ 250 Hz: cabe la medición completa de 1.5 min.
 WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "30000"))
@@ -155,9 +159,17 @@ def get_progress() -> dict[str, Any]:
             if missing >= STREAM_PAUSE_SEC * SAMPLE_RATE_HZ:
                 wave += [PAUSE_SAMPLE] * missing
                 out["leadOff"] = True
-                out["message"] = "Sin contacto. Ponga los dedos firmes en las placas."
+                out["message"] = (
+                    "Sin contacto. Dedos firmes en las placas, sin apretar; "
+                    "brazos relajados."
+                )
         out["wave"] = wave[-WAVE_PROGRESS_POINTS:]
         return out
+
+
+def _useful_sample_count(wave: list[int]) -> int:
+    """Muestras con contacto (fuera de rieles / pausa)."""
+    return sum(1 for x in wave if ADC_RAIL_LOW < x < ADC_RAIL_HIGH)
 
 
 def unpack_12bit(body: bytes) -> list[int]:
@@ -184,9 +196,8 @@ class WaveFrameAssembler:
     Junta las dos notificaciones (H + D) de cada trama de onda, valida el
     checksum y devuelve las 22 muestras crudas de 12 bits.
 
-    Una trama con checksum malo se descarta entera. Si se pierde una de las
-    dos mitades (no hay con qué validar), se entregan las muestras de la mitad
-    que sí llegó: es dato real y tirarlo solo agranda el hueco.
+    Trama con checksum malo o mitad huérfana: se descarta (el reloj rellena
+    el hueco con pausa). No se inyectan muestras sin checksum.
     """
 
     def __init__(self) -> None:
@@ -202,11 +213,10 @@ class WaveFrameAssembler:
     def feed(self, data: bytes) -> tuple[list[int], int | None]:
         """Devuelve (muestras, byte de FC del aparato o None)."""
         if _is_wave_head(data):
-            stale = self._head
-            self._head = data
-            if stale is not None:
+            if self._head is not None:
+                # Cabeza previa sin cola: no inyectar (relleno por reloj).
                 self.orphans += 1
-                return unpack_12bit(stale[5:20]), None
+            self._head = data
             return [], None
 
         if _is_wave_tail(data):
@@ -214,7 +224,7 @@ class WaveFrameAssembler:
             self._head = None
             if head is None:
                 self.orphans += 1
-                return unpack_12bit(data[:18]), None
+                return [], None
             frame = head + data
             if (sum(frame[2:-1]) & 0xFF) != frame[-1]:
                 self.checksum_errors += 1
@@ -266,11 +276,9 @@ def notification_handler(_sender: Any, data: bytearray) -> None:
             _wave_t0 = now
         if _wave_t_first is None:
             _wave_t_first = now
-        # El aparato deja de transmitir mientras no hay contacto. Ese tiempo
-        # se marca con ceros (bajo el riel del ADC = «sin señal») para que el
-        # eje de tiempo no se encoja y el kiosko lo dibuje como hueco.
+        # Pausa / trama perdida: rellenar todo hueco para no comprimir RR.
         missing = _missing_samples(now)
-        if missing >= GAP_FILL_SEC * SAMPLE_RATE_HZ:
+        if missing >= GAP_FILL_MIN_SAMPLES:
             _wave_samples.extend([PAUSE_SAMPLE] * missing)
             _wave_total += missing
         _wave_t_last = now
@@ -281,7 +289,7 @@ def notification_handler(_sender: Any, data: bytearray) -> None:
     if n <= 16 or n % 24 == 0:
         set_progress(
             "measure",
-            f"Onda en vivo… {n} puntos. Dedos en las placas; luego Ya terminó.",
+            f"Onda en vivo… {n} puntos. Contacto firme sin apretar; luego Ya terminó.",
         )
 
 
@@ -406,7 +414,7 @@ async def measure_once() -> dict[str, Any]:
 
             set_progress(
                 "measure",
-                "Conectado. Capturando… ponga los dedos y manténgalos ~1.5 min.",
+                "Conectado. Dedos firmes sin apretar, brazos relajados ~1.5 min.",
             )
             await _subscribe_all(client)
             await asyncio.sleep(0.8)
@@ -421,20 +429,28 @@ async def measure_once() -> dict[str, Any]:
                 with _lock:
                     done = _patient_done
                     n = _wave_total
+                    useful_n = _useful_sample_count(list(_wave_samples))
                 now = time.monotonic()
                 elapsed = now - started
+                useful_sec = useful_n / SAMPLE_RATE_HZ
 
                 if done:
-                    # “Ya terminó” del paciente: cierra cuando el usuario lo pida.
                     with _lock:
                         _patient_done = False
-                    break
+                    # No cerrar si aún no hay ~30 s de contacto útil (manual MD100C).
+                    if useful_sec >= MIN_USEFUL_SEC and n >= MIN_WAVE_POINTS:
+                        break
+                    set_progress(
+                        "measure",
+                        f"Aún faltan datos útiles ({int(useful_sec)}/{int(MIN_USEFUL_SEC)} s "
+                        "con contacto). Mantenga dedos firmes sin apretar.",
+                    )
 
-                # Si no pulsan Ya terminó, completa solo al llegar a 1.5 min.
+                # Auto-cierre a 1.5 min (la validación final exige ≥30 s útiles).
                 if elapsed >= MIN_MEASURE_SEC and n >= MIN_WAVE_POINTS:
                     set_progress(
                         "measure",
-                        f"Trazado listo ({n} puntos, {int(elapsed)} s). Cerrando…",
+                        f"Trazado listo ({n} puntos, {int(useful_sec)} s útiles). Cerrando…",
                     )
                     break
 
@@ -442,13 +458,14 @@ async def measure_once() -> dict[str, Any]:
                 if sec != last_tick and (sec % 5 == 0 or sec < 3):
                     last_tick = sec
                     tip = (
-                        "Mantenga los dedos en las placas."
+                        "Contacto firme sin apretar; brazos relajados."
                         if n >= 8
-                        else "Ponga los dedos en las placas."
+                        else "Ponga los dedos en las placas (sin apretar)."
                     )
                     set_progress(
                         "measure",
-                        f"Capturando… {sec}/{int(MIN_MEASURE_SEC)} s. {tip}",
+                        f"Capturando… {sec}/{int(MIN_MEASURE_SEC)} s "
+                        f"(útiles ~{int(useful_sec)} s). {tip}",
                     )
 
                 # Snapshot cada 15 s para ver cómo va saliendo la onda.
@@ -480,10 +497,13 @@ async def measure_once() -> dict[str, Any]:
                 measured_rate = _measured_rate_hz(total)
                 packets = list(_packet_log)
 
-            if total < MIN_WAVE_POINTS:
+            useful = _useful_sample_count(wave)
+            useful_sec = useful / SAMPLE_RATE_HZ
+            if total < MIN_WAVE_POINTS or useful_sec < MIN_USEFUL_SEC:
                 raise RuntimeError(
                     "Trazado insuficiente del MD100C_P. "
-                    "Mantenga los dedos firmes en las placas ~1.5 min y toque Ya terminó."
+                    "Dedos firmes sin apretar, brazos relajados ≥30 s con contacto "
+                    "(ideal ~1.5 min) y toque Ya terminó. Si la piel está muy seca, humedezca."
                 )
 
             capture_path = _save_capture(wave, total, measured_rate, packets)

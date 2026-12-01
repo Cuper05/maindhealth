@@ -322,8 +322,8 @@ describe("assessLiveEcgContact", () => {
   });
 });
 
-describe("buildMeasuredRhythmWave (gráfica a partir de la medición)", () => {
-  it("con latidos limpios arma una tira con FC ~72 y picos R claros", () => {
+describe("buildMeasuredRhythmWave (gráfica = señal medida)", () => {
+  it("con latidos limpios muestra tira measured o ensemble con FC ~72", () => {
     const sig = cleanRegular(72, 40);
     const { samples, mode, displayBpm, beatCount } = buildMeasuredRhythmWave(sig, {
       sampleRateHz: FS,
@@ -333,33 +333,38 @@ describe("buildMeasuredRhythmWave (gráfica a partir de la medición)", () => {
     expect(samples.length).toBe(ECG_STRIP_SECONDS * FS);
     expect(beatCount).toBeGreaterThan(8);
     expect(Math.abs(displayBpm - 72)).toBeLessThanOrEqual(3);
-    expect(["ensemble", "paced"]).toContain(mode);
-    // Un R alto cerca de cada segundo (ritmo ~72 → RR 0.83 s).
-    const peaks = detectQrs(samples, FS);
+    expect(["ensemble", "measured"]).toContain(mode);
+    const peaks = detectQrs(
+      samples.map((v) => (Number.isFinite(v) ? v : 0)),
+      FS,
+    );
     expect(peaks.length).toBeGreaterThanOrEqual(8);
-    expect(Math.max(...samples.map(Math.abs))).toBeGreaterThan(120);
+    expect(
+      Math.max(...samples.filter(Number.isFinite).map((v) => Math.abs(v))),
+    ).toBeGreaterThan(40);
   });
 
-  it("sin R claros usa el respaldo (oxímetro) y sigue dibujando PQRST", () => {
+  it("sin señal clara devuelve tira measured (no PQRST sintético)", () => {
     const flat = Array.from({ length: FS * 20 }, () => 0);
-    const { samples, mode, displayBpm } = buildMeasuredRhythmWave(flat, {
+    const { samples, mode } = buildMeasuredRhythmWave(flat, {
       sampleRateHz: FS,
       windowSec: 10,
       fallbackBpm: 66,
     });
-    expect(mode).toBe("paced");
-    expect(displayBpm).toBe(66);
-    expect(detectQrs(samples, FS).length).toBeGreaterThanOrEqual(8);
+    expect(mode).toBe("measured");
+    expect(samples.length).toBe(10 * FS);
+    // No inventa picos sinusoidales: la señal plana sigue plana.
+    expect(detectQrs(samples.map((v) => (Number.isFinite(v) ? v : 0)), FS).length).toBe(0);
   });
 
-  it("en vivo produce 4 s con latidos al ritmo medido", () => {
+  it("en vivo entrega 4 s de la señal limpia reciente", () => {
     const live = buildLiveMeasuredRhythmWave(cleanRegular(72, 25), {
       sampleRateHz: FS,
       liveSec: 4,
       fallbackBpm: 72,
     });
+    expect(live.mode).toBe("measured");
     expect(live.samples.length).toBe(4 * FS);
-    expect(Math.abs(live.displayBpm - 72)).toBeLessThanOrEqual(4);
     expect(detectQrs(live.samples, FS).length).toBeGreaterThanOrEqual(3);
   });
 });

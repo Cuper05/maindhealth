@@ -15,7 +15,7 @@
  * scipy.signal.filtfilt / NeuroKit2 / BioSPPy).
  */
 
-/** Tasa nominal del MD100C_P (ficha del fabricante y medida en capturas). */
+/** Tasa del stream BLE del MD100C_P (medido ~250 Hz; manual cita ADC 500 Hz). */
 export const MD100C_SAMPLE_RATE_HZ = 250;
 
 export const ECG_FILTER = {
@@ -32,8 +32,8 @@ export const QRS_BAND = { lowHz: 5, highHz: 15 } as const;
  * Rieles del ADC de 12 bits vistos en capturas reales (728 y 3368):
  * amplificador saturado = dedos fuera de las placas. No es señal cardiaca.
  */
-export const ADC12_RAIL_LOW = 736;
-export const ADC12_RAIL_HIGH = 3360;
+export const ADC12_RAIL_LOW = 728;
+export const ADC12_RAIL_HIGH = 3368;
 /**
  * El amplificador se pega al riel también con los dedos puestos (un pico
  * que se recorta dura decenas de ms). Eso no es «sin contacto»: sin contacto
