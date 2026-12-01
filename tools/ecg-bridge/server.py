@@ -48,6 +48,12 @@ ACTIVATE_COMMANDS = [
     bytes([0x55, 0xAA, 0x20, 0x00, 0x00, 0x00, 0x20]),
 ]
 
+CAPTURE_DIR = os.environ.get(
+    "ECG_CAPTURE_DIR",
+    os.path.join(os.path.dirname(__file__), "captures"),
+)
+CAPTURE_ENABLED = os.environ.get("ECG_CAPTURE", "").strip() in ("1", "true", "yes")
+
 _lock = threading.Lock()
 _progress: dict[str, Any] = {"phase": "idle", "message": "Listo", "device": "md100c_p"}
 _patient_done = False
@@ -57,6 +63,23 @@ _wave_samples: deque[int] = deque(maxlen=WAVE_BUFFER_MAX)
 _wave_total = 0
 _hex_logged = 0
 _wave_t0: float | None = None
+_wave_t_first: float | None = None
+_wave_t_last: float | None = None
+_packet_log: list[dict[str, Any]] = []
+
+
+def _compute_sample_rate_hz(total: int) -> float | None:
+    """
+    Fs por ventana activa de muestras (no wall-clock desde connect).
+    Evita basura tipo 7.5 Hz cuando hubo dedos sueltos al inicio/final.
+    """
+    if total <= 8 or _wave_t_first is None or _wave_t_last is None:
+        return None
+    span = max(0.25, _wave_t_last - _wave_t_first)
+    rate = (total - 1) / span
+    if rate < 20 or rate > 200:
+        return None
+    return round(rate, 1)
 
 
 def set_progress(phase: str, message: str) -> None:
@@ -65,9 +88,9 @@ def set_progress(phase: str, message: str) -> None:
         _progress["message"] = message
         _progress["device"] = "md100c_p"
         _progress["wavePoints"] = _wave_total
-        if _wave_t0 is not None and _wave_total > 8:
-            elapsed = max(0.25, time.monotonic() - _wave_t0)
-            _progress["sampleRateHz"] = round(_wave_total / elapsed, 1)
+        rate = _compute_sample_rate_hz(_wave_total)
+        if rate is not None:
+            _progress["sampleRateHz"] = rate
         elif "sampleRateHz" in _progress:
             del _progress["sampleRateHz"]
 
@@ -162,18 +185,33 @@ def _log_hex(data: bytes, note: str = "") -> None:
 
 
 def notification_handler(_sender: Any, data: bytearray) -> None:
-    global _wave_total, _wave_t0
+    global _wave_total, _wave_t0, _wave_t_first, _wave_t_last
     raw = bytes(data)
+    now = time.monotonic()
     points = extract_wave_points(raw)
     note = f"wave+{len(points)} " if points else ""
     _log_hex(raw, note)
+
+    with _lock:
+        if CAPTURE_ENABLED and len(_packet_log) < 8000:
+            _packet_log.append(
+                {
+                    "t": round(now, 4),
+                    "len": len(raw),
+                    "hex": raw.hex(" "),
+                    "points": points,
+                }
+            )
 
     if not points:
         return
 
     with _lock:
         if _wave_t0 is None:
-            _wave_t0 = time.monotonic()
+            _wave_t0 = now
+        if _wave_t_first is None:
+            _wave_t_first = now
+        _wave_t_last = now
         _wave_samples.extend(points)
         _wave_total += len(points)
         n = _wave_total
@@ -217,13 +255,46 @@ async def _subscribe_all(client: BleakClient) -> None:
                 print(f"[ecg-bridge]  notify fail {char.uuid}: {err}", flush=True)
 
 
+def _save_capture(
+    wave: list[int],
+    total: int,
+    rate: float | None,
+    packets: list[dict[str, Any]],
+) -> str | None:
+    if not CAPTURE_ENABLED:
+        return None
+    try:
+        os.makedirs(CAPTURE_DIR, exist_ok=True)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        path = os.path.join(CAPTURE_DIR, f"ecg-{stamp}.json")
+        payload = {
+            "savedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "address": TARGET_ADDRESS,
+            "wavePoints": total,
+            "sampleRateHz": rate,
+            "wave": wave,
+            "packets": packets,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        print(f"[ecg-bridge] captura guardada {path}", flush=True)
+        return path
+    except Exception as err:  # noqa: BLE001
+        print(f"[ecg-bridge] no se pudo guardar captura: {err}", flush=True)
+        return None
+
+
 async def measure_once() -> dict[str, Any]:
     global _patient_done, _wave_total, _hex_logged, _wave_t0
+    global _wave_t_first, _wave_t_last, _packet_log
 
     with _lock:
         _wave_samples.clear()
         _wave_total = 0
         _wave_t0 = None
+        _wave_t_first = None
+        _wave_t_last = None
+        _packet_log = []
         _patient_done = False
         _hex_logged = 0
 
@@ -243,10 +314,8 @@ async def measure_once() -> dict[str, Any]:
             await asyncio.sleep(0.8)
             await _write_activate(client)
 
-            # Reloj desde el arranque (siempre lee; no espera “estable”).
+            # Reloj de duración de sesión (cierre a 1.5 min).
             started = time.monotonic()
-            with _lock:
-                _wave_t0 = started
             last_tick = -1
             while time.monotonic() < deadline:
                 done = False
@@ -292,10 +361,8 @@ async def measure_once() -> dict[str, Any]:
             with _lock:
                 wave = list(_wave_samples)
                 total = _wave_total
-                rate = None
-                if _wave_t0 is not None and total > 8:
-                    elapsed = max(0.25, time.monotonic() - _wave_t0)
-                    rate = round(total / elapsed, 1)
+                rate = _compute_sample_rate_hz(total)
+                packets = list(_packet_log)
 
             if total < MIN_WAVE_POINTS:
                 raise RuntimeError(
@@ -303,6 +370,7 @@ async def measure_once() -> dict[str, Any]:
                     "Mantenga los dedos firmes en las placas ~1.5 min y toque Ya terminó."
                 )
 
+            capture_path = _save_capture(wave, total, rate, packets)
             rhythm = "Trazado ECG registrado (MD100C_P)"
             set_progress("idle", f"{rhythm} · {total} puntos")
             out: dict[str, Any] = {
@@ -315,6 +383,8 @@ async def measure_once() -> dict[str, Any]:
             }
             if rate is not None:
                 out["sampleRateHz"] = rate
+            if capture_path:
+                out["capturePath"] = capture_path
             return out
     except Exception as err:
         msg = str(err) or err.__class__.__name__

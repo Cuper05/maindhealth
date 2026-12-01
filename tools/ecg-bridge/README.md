@@ -45,3 +45,17 @@ node server.mjs
 ```
 
 Variable opcional: `ECG_MD100C_ADDRESS` (por defecto la MAC fija de arriba).
+
+## Captura para iterar el algoritmo
+
+```bat
+capturar-con-hex.bat
+```
+
+O, con el bridge ya corriendo:
+
+```bat
+node capturar-sesion.mjs --seconds 100
+```
+
+Con `ECG_CAPTURE=1` el bridge guarda JSON en `captures/` (onda + paquetes BLE hex) para depurar decode/fs/morfología.

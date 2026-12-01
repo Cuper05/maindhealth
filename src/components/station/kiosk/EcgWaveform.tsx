@@ -275,17 +275,18 @@ export function EcgWaveform({
       }
       seenLenRef.current = samples.length;
 
-      // Suavizado visual ligero encima del IIR (no inventa latidos).
+      // Suavizado visual ligero. Paper (PQRST) usa ventana corta para no aplastar QRS.
+      const softWin = paper ? 3 : 5;
       let frame: number[];
       if (live) {
-        const soft = softenMonitorWave(samples.slice(-cols), 5);
+        const soft = softenMonitorWave(samples.slice(-cols), softWin);
         const pad = Math.max(0, cols - soft.length);
         frame = [
           ...Array.from({ length: pad }, () => Number.NaN),
           ...soft,
         ];
       } else {
-        const soft = softenMonitorWave(samples, 5);
+        const soft = softenMonitorWave(samples, softWin);
         const dens = paper ? cols * 3 : cols * 2;
         frame = downsampleEven(soft, Math.min(soft.length, dens));
       }

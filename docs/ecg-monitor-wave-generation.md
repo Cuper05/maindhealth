@@ -49,9 +49,9 @@ En tiempo discreto (implementación kiosko), para un latido con R en tiempo `t_R
 z(t) = \sum_i a_i \cdot \underbrace{\exp\left(-\frac{(t - t_i)^2}{2 \sigma_i^2}\right)}_{\text{lóbulo gaussiano}}
 \]
 
-con `t_i = t_R + (θ_i / 360°) · T` (o offsets fijos en segundos escalados al RR) y `σ_i` proporcional a `b_i · T`.
+con `t_i = t_R + f_i · T` (fracciones de RR tipo ECGSYN) y `σ_i` en **segundos** dimensionados para ~40–100 Hz.
 
-Escala típica de visualización ECGSYN: normalizar `z` a ≈ −0.4 … +1.2 mV (o unidades de display del kiosko centradas en baseline 512).
+**Trampa a ~60 Hz:** usar `bi` de `ecgsyn.m` sin reescalar produce σ ≪ 1 muestra → spikes de 1 px (“onda culera”). El kiosko fuerza σ mínima ≈ 1.25 muestras y anchos P/QRS/T legibles; además **ignora** `sampleRateHz` del bridge si sale de 25–160 (p. ej. basura 7.5 Hz por dead-time).
 
 Fuentes: [PhysioNet ECGSYN](https://physionet.org/content/ecgsyn/1.0.0/); McSharry et al., *A dynamical model for generating synthetic electrocardiogram signals*, IEEE TBME 50(3), 2003.
 

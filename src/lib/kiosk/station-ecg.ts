@@ -153,20 +153,24 @@ export function prepareWaveForDisplay(
 }
 
 /**
- * Morfología PQRST tipo ECGSYN / McSharry (PhysioNet).
- * Ver docs/ecg-monitor-wave-generation.md — solo visualización educativa.
- * ti (°) / ai / bi por defecto de ecgsyn.m: P Q R S T.
+ * Morfología PQRST educativa (ratios ECGSYN / McSharry, PhysioNet).
+ * Ver docs/ecg-monitor-wave-generation.md.
+ *
+ * Importante: a ~60 Hz del MD100C_P los bi “puros” de ecgsyn.m dan σ ≪ 1
+ * muestra → picos de 1 px y trazo “culero”. Aquí usamos offsets/anchos en
+ * segundos dimensionados para verse bien a 40–100 Hz (QRS ~5–7 muestras).
  */
-const ECGSYN_EVENTS = [
-  { deg: -70, a: 1.2, b: 0.25 }, // P
-  { deg: -15, a: -5, b: 0.1 }, // Q
-  { deg: 0, a: 30, b: 0.1 }, // R
-  { deg: 15, a: -7.5, b: 0.1 }, // S
-  { deg: 100, a: 0.75, b: 0.4 }, // T
+const ECGSYN_LOBES = [
+  // tFrac del RR respecto a R | σ base (s) | amp relativa a R
+  { tFrac: -0.22, sigma: 0.032, a: 0.16 }, // P
+  { tFrac: -0.055, sigma: 0.014, a: -0.22 }, // Q
+  { tFrac: 0, sigma: 0.016, a: 1 }, // R
+  { tFrac: 0.05, sigma: 0.015, a: -0.32 }, // S
+  { tFrac: 0.28, sigma: 0.055, a: 0.3 }, // T
 ] as const;
 
-/** Escala ai≈30 → ~240 unidades de display. */
-const ECGSYN_AMP_SCALE = 8;
+/** Altura R en unidades de display (~papel). */
+const ECGSYN_R_HEIGHT = 220;
 
 function gaussianLobe(
   tSec: number,
@@ -179,21 +183,44 @@ function gaussianLobe(
   return amp * Math.exp(-(d * d) / (2 * sigma * sigma));
 }
 
-/** Un latido ECGSYN centrado en tR; rrSec escala timing y anchos. */
+/** fs usable para morfología / picos (el bridge a veces reporta basura <20 Hz). */
+export function sanitizeEcgSampleRateHz(
+  reported: number | undefined,
+  fallback = 60,
+): number {
+  if (
+    typeof reported === "number" &&
+    Number.isFinite(reported) &&
+    reported >= 25 &&
+    reported <= 160
+  ) {
+    return reported;
+  }
+  return fallback;
+}
+
+/** Un latido PQRST centrado en tR; rrSec escala timing. */
 export function ecgsynBeatDelta(
   t: number,
   tR: number,
   rrSec: number,
   ampScale: number,
+  sampleRateHz = 60,
 ): number {
-  const rr = Math.min(1.6, Math.max(0.4, rrSec));
-  // Anchos ~ECGSYN bi escalados al RR (ref. 60–72 lpm).
-  const widthScale = Math.sqrt(rr / 0.85);
+  const rr = Math.min(1.6, Math.max(0.45, rrSec));
+  const rrScale = rr / 0.83;
+  // σ mínima ≈ 1.25 muestras para que el QRS no sea un spike de 1 px.
+  const minSigma = 1.25 / Math.max(30, sampleRateHz);
   let dy = 0;
-  for (const ev of ECGSYN_EVENTS) {
-    const tI = tR + (ev.deg / 360) * rr;
-    const sigma = Math.max(0.006, ev.b * 0.22 * widthScale);
-    dy += gaussianLobe(t, tI, sigma, ev.a * ECGSYN_AMP_SCALE * ampScale);
+  for (const lobe of ECGSYN_LOBES) {
+    const tI = tR + lobe.tFrac * rr;
+    const sigma = Math.max(minSigma, lobe.sigma * Math.sqrt(rrScale));
+    dy += gaussianLobe(
+      t,
+      tI,
+      sigma,
+      lobe.a * ECGSYN_R_HEIGHT * ampScale,
+    );
   }
   return dy;
 }
@@ -206,18 +233,16 @@ export function buildSinusRhythmWave(
   bpm = 72,
   sampleRate = 60,
 ): number[] {
+  const fs = sanitizeEcgSampleRateHz(sampleRate, 60);
   const hr = Math.min(140, Math.max(40, Math.round(bpm)));
-  const samplesPerBeat = Math.max(
-    20,
-    Math.round((60 / hr) * sampleRate),
-  );
-  const rr = samplesPerBeat / sampleRate;
+  const samplesPerBeat = Math.max(20, Math.round((60 / hr) * fs));
+  const rr = samplesPerBeat / fs;
   const tR = Math.min(0.32, rr * 0.34);
 
   const out: number[] = [];
   for (let i = 0; i < points; i++) {
-    const t = (i % samplesPerBeat) / sampleRate;
-    out.push(Math.round(512 + ecgsynBeatDelta(t, tR, rr, 1)));
+    const t = (i % samplesPerBeat) / fs;
+    out.push(Math.round(512 + ecgsynBeatDelta(t, tR, rr, 1, fs)));
   }
   return out;
 }
@@ -303,11 +328,11 @@ function paintEcgsynBeatAt(
   ampScale: number,
 ) {
   const n = out.length;
-  const i0 = Math.max(0, Math.floor((tR - 0.35 * rrSec) * sampleRate));
-  const i1 = Math.min(n - 1, Math.ceil((tR + 0.55 * rrSec) * sampleRate));
+  const i0 = Math.max(0, Math.floor((tR - 0.4 * rrSec) * sampleRate));
+  const i1 = Math.min(n - 1, Math.ceil((tR + 0.6 * rrSec) * sampleRate));
   for (let i = i0; i <= i1; i++) {
     const t = i / sampleRate;
-    out[i] = (out[i] ?? 0) + ecgsynBeatDelta(t, tR, rrSec, ampScale);
+    out[i] = (out[i] ?? 0) + ecgsynBeatDelta(t, tR, rrSec, ampScale, sampleRate);
   }
 }
 
@@ -320,17 +345,17 @@ export function buildDisplaySinusFromSamples(
   raw: number[],
   opts?: { sampleRateHz?: number; fallbackBpm?: number },
 ): number[] {
-  const sampleRate = opts?.sampleRateHz ?? 60;
+  const sampleRate = sanitizeEcgSampleRateHz(opts?.sampleRateHz, 60);
   const finite = raw.filter((n) => Number.isFinite(n));
   if (finite.length === 0) return [];
 
-  // Acepta crudo (con ~34) o ya filtrado (AC).
+  // Acepta crudo (strip ~34) o ya filtrado/AC del kiosko. No re-IIR aquí:
+  // el filtrado clínico ya corre en prepareWaveForDisplay / analyzeEcgWave.
   const pts = stripProtocolConstant(finite);
   const { peaks, baseline } = findRealRPeaks(pts, sampleRate);
   const displayBase = Number.isFinite(baseline) ? baseline : 512;
-  // Si la señal está AC-acoplada (media ~0), anclar a 512 para papel.
-  const base =
-    Math.abs(displayBase) < 80 ? 512 : displayBase;
+  // Señal AC (media ~0) → anclar a 512 tipo papel ECG.
+  const base = Math.abs(displayBase) < 80 ? 512 : displayBase;
 
   if (peaks.length >= 2) {
     const out = Array.from({ length: pts.length }, () => base);
@@ -349,12 +374,11 @@ export function buildDisplaySinusFromSamples(
     for (let i = 0; i < peaks.length; i++) {
       const peak = peaks[i]!;
       const rr =
-        i === 0
-          ? medRr
-          : Math.min(1.6, Math.max(0.4, rrs[i - 1]!));
+        i === 0 ? medRr : Math.min(1.6, Math.max(0.45, rrs[i - 1]!));
+      // Amplitud visual estable: no heredar ruido de picos basura del lead.
       const ampScale = Math.min(
-        1.5,
-        Math.max(0.5, Math.abs(peak.amp) / Math.max(medianAmp, 1)),
+        1.25,
+        Math.max(0.75, Math.abs(peak.amp) / Math.max(medianAmp, 1)),
       );
       paintEcgsynBeatAt(
         out,
