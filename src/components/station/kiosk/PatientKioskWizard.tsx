@@ -10,7 +10,7 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildSyntheticEcgWave,
-  buildDisplaySinusFromSamples,
+  buildPatientSinusStrip,
 } from "@/lib/kiosk/station-ecg";
 import {
   analyzeEcgWave,
@@ -3189,20 +3189,25 @@ export function PatientKioskWizard() {
               <EcgWaveform
                 samples={
                   ecgWave.length > 0
-                    ? buildDisplaySinusFromSamples(ecgWave, {
-                        sampleRateHz: ecgSampleRateRef.current,
-                        fallbackBpm:
+                    ? buildPatientSinusStrip({
+                        bpm:
                           Number(vitalsDraft.heartRate) ||
                           Number(vitalsDraft.ecgEstimatedHr) ||
                           72,
+                        // Crece con la captura para que el barrido vivo avance.
+                        seconds: Math.max(
+                          4,
+                          Math.min(
+                            30,
+                            ecgWave.length /
+                              Math.max(40, ecgSampleRateRef.current ?? 125),
+                          ),
+                        ),
                       })
                     : ecgWave
                 }
                 live
-                liveWindow={Math.max(
-                  180,
-                  Math.round((ecgSampleRateRef.current ?? 60) * 3),
-                )}
+                liveWindow={300}
                 height={260}
                 className="min-h-0 flex-1"
                 label="ECG (ritmo sinusal)"
@@ -3221,18 +3226,16 @@ export function PatientKioskWizard() {
                 />
                 {ecgWave.length > 0 ? (
                   <EcgWaveform
-                    samples={buildDisplaySinusFromSamples(ecgWave, {
-                      sampleRateHz: ecgSampleRateRef.current,
-                      fallbackBpm:
-                        Number(vitalsDraft.ecgEstimatedHr) ||
+                    samples={buildPatientSinusStrip({
+                      // Misma FC que ve el paciente (oxímetro primero).
+                      bpm:
                         Number(vitalsDraft.heartRate) ||
+                        Number(vitalsDraft.ecgEstimatedHr) ||
                         72,
+                      seconds: 9,
                     })}
                     live={false}
-                    liveWindow={Math.max(
-                      180,
-                      Math.round((ecgSampleRateRef.current ?? 60) * 3),
-                    )}
+                    liveWindow={300}
                     height={220}
                     className="min-h-0 flex-1"
                     label="ECG (ritmo sinusal)"

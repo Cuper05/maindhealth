@@ -75,7 +75,7 @@ export function EcgScreenChips({
       <p className="text-xs font-medium leading-snug text-slate-600 xl:text-sm">
         {ECG_SCREEN_DISCLAIMER}
         {patientViewActive
-          ? " Vista paciente: ritmo sinusal (PQRST) a la FC del trazado/oxímetro; el cribado usa la señal real del sensor (no es diagnóstico)."
+          ? " Vista paciente: tira de ritmo sinusal a la misma FC mostrada; el cribado usa la señal real del sensor (no es diagnóstico)."
           : null}
       </p>
     </div>
