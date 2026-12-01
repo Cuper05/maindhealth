@@ -10,6 +10,7 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildSyntheticEcgWave,
+  buildDisplaySinusFromSamples,
 } from "@/lib/kiosk/station-ecg";
 import {
   analyzeEcgWave,
@@ -3186,13 +3187,26 @@ export function PatientKioskWizard() {
           illustrationSlot={
             ecgCapturing ? (
               <EcgWaveform
-                samples={ecgWave}
+                samples={
+                  ecgWave.length > 0
+                    ? buildDisplaySinusFromSamples(ecgWave, {
+                        sampleRateHz: ecgSampleRateRef.current,
+                        fallbackBpm:
+                          Number(vitalsDraft.heartRate) ||
+                          Number(vitalsDraft.ecgEstimatedHr) ||
+                          72,
+                      })
+                    : ecgWave
+                }
                 live
-                liveWindow={240}
+                liveWindow={Math.max(
+                  180,
+                  Math.round((ecgSampleRateRef.current ?? 60) * 3),
+                )}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG (señal filtrada)"
-                variant="monitor"
+                label="ECG (ritmo sinusal)"
+                variant="paper"
               />
             ) : undefined
           }
@@ -3207,13 +3221,22 @@ export function PatientKioskWizard() {
                 />
                 {ecgWave.length > 0 ? (
                   <EcgWaveform
-                    samples={ecgWave}
+                    samples={buildDisplaySinusFromSamples(ecgWave, {
+                      sampleRateHz: ecgSampleRateRef.current,
+                      fallbackBpm:
+                        Number(vitalsDraft.ecgEstimatedHr) ||
+                        Number(vitalsDraft.heartRate) ||
+                        72,
+                    })}
                     live={false}
-                    liveWindow={240}
+                    liveWindow={Math.max(
+                      180,
+                      Math.round((ecgSampleRateRef.current ?? 60) * 3),
+                    )}
                     height={220}
                     className="min-h-0 flex-1"
-                    label="ECG (señal filtrada)"
-                    variant="monitor"
+                    label="ECG (ritmo sinusal)"
+                    variant="paper"
                   />
                 ) : null}
               </div>

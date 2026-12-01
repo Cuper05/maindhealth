@@ -13,12 +13,12 @@ Servicio local en `http://127.0.0.1:3928`.
 - Entrega la **onda en vivo** (`wave` en `GET /progress`) para el trazado del kiosko.
 - **No** entrega frecuencia cardiaca: los **lpm** los toma el oxímetro CMS50D+.
 
-### Decodificación de onda (ChoiceMMed / `ecg.py`)
+### Decodificación de onda (ChoiceMMed / capturas reales)
 
-1. Trama `0x01` de 16 bytes: **5 muestras** `[LO, HI, FLAG]` → `amplitud = LO | (HI<<8)`.
-2. Se elimina el **constante ~34** intercalado (si no, el gráfico sale triangular).
-3. Fallback `ecg.py`: `len >= 4` y `30 <= data[3] <= 200` (omite 34 de relleno).
-4. Nota: un ECG real **no** es un seno puro (tiene morfología P–QRS–T / ruido de lead de dedos).
+1. Pares BLE ~11 Hz: `55 AA 22 22 00` + 5×`[LO,HI,FLAG]`, luego paquete 20 B con 6×`[LO,HI,FLAG]`.
+2. Amplitud útil = **LO** → ~125 Hz de trazo (no tomar solo `data[3]`).
+3. Legacy: trama `0x01` + 5×`[LO,HI,FLAG]` uint16 y strip del constante ~34.
+4. Vista paciente: morfología PQRST educativa a la FC del trazado; cribado sobre señal real.
 
 ## Una sola vez
 
