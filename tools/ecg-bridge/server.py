@@ -94,7 +94,13 @@ _lock = threading.Lock()
 _progress: dict[str, Any] = {"phase": "idle", "message": "Listo", "device": "md100c_p"}
 _patient_done = False
 _reading = False
+# Nueva /read o POST /cancel: aborta measure_once para dejar empezar otra.
+_cancel_requested = False
 _loop: asyncio.AbstractEventLoop | None = None
+
+
+class MeasureCancelled(RuntimeError):
+    """La medición se canceló a propósito (nueva lectura o /cancel)."""
 _wave_samples: deque[int] = deque(maxlen=WAVE_BUFFER_MAX)
 _wave_total = 0
 _hex_logged = 0
@@ -427,6 +433,8 @@ async def measure_once() -> dict[str, Any]:
             while time.monotonic() < deadline:
                 done = False
                 with _lock:
+                    if _cancel_requested:
+                        raise MeasureCancelled("Lectura de ECG cancelada.")
                     done = _patient_done
                     n = _wave_total
                     useful_n = _useful_sample_count(list(_wave_samples))
@@ -529,6 +537,9 @@ async def measure_once() -> dict[str, Any]:
             if capture_path:
                 out["capturePath"] = capture_path
             return out
+    except MeasureCancelled:
+        set_progress("idle", "Lectura cancelada. Listo para una nueva.")
+        raise
     except Exception as err:
         msg = str(err) or err.__class__.__name__
         if "not found" in msg.lower() or "could not" in msg.lower() or "failed to connect" in msg.lower():
@@ -538,6 +549,29 @@ async def measure_once() -> dict[str, Any]:
             )
         set_progress("idle", msg)
         raise RuntimeError(msg) from err
+
+
+def request_cancel_reading() -> bool:
+    """Pide abortar la medición en curso. True si había una activa."""
+    global _cancel_requested
+    with _lock:
+        if not _reading:
+            _cancel_requested = False
+            return False
+        _cancel_requested = True
+        return True
+
+
+def wait_until_not_reading(timeout_sec: float = 12.0) -> bool:
+    """Espera a que termine/cancele la /read anterior. True si quedó libre."""
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        with _lock:
+            if not _reading:
+                return True
+        time.sleep(0.05)
+    with _lock:
+        return not _reading
 
 
 def run_measure_sync() -> dict[str, Any]:
@@ -595,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
         self._send(404, {"ok": False, "error": "Not found"})
 
     def do_POST(self) -> None:  # noqa: N802
-        global _patient_done, _reading
+        global _patient_done, _reading, _cancel_requested
 
         path = urlparse(self.path).path
         self._read_json()  # consume el cuerpo; no lleva parámetros
@@ -607,21 +641,59 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
             return
 
+        if path == "/cancel":
+            was = request_cancel_reading()
+            if was:
+                wait_until_not_reading(12.0)
+            set_progress("idle", "Listo")
+            self._send(200, {"ok": True, "cancelled": was})
+            return
+
         if path == "/read":
+            # Si ya hay una lectura, cancelarla y arrancar esta (no 409).
+            if request_cancel_reading():
+                set_progress("connect", "Cancelando lectura anterior…")
+                if not wait_until_not_reading(12.0):
+                    self._send(
+                        503,
+                        {
+                            "ok": False,
+                            "error": "No se pudo cancelar la lectura anterior del ECG. Reintente.",
+                        },
+                    )
+                    return
+
             with _lock:
                 if _reading:
-                    self._send(409, {"ok": False, "error": "Ya hay una lectura de ECG en curso."})
+                    self._send(
+                        503,
+                        {
+                            "ok": False,
+                            "error": "El bridge ECG sigue ocupado tras cancelar. Reintente.",
+                        },
+                    )
                     return
                 _reading = True
+                _cancel_requested = False
 
             try:
                 result = run_measure_sync()
                 self._send(200, result)
+            except MeasureCancelled:
+                self._send(
+                    200,
+                    {
+                        "ok": False,
+                        "cancelled": True,
+                        "error": "Lectura de ECG cancelada.",
+                    },
+                )
             except Exception as err:
                 self._send(503, {"ok": False, "error": str(err)})
             finally:
                 with _lock:
                     _reading = False
+                    _cancel_requested = False
             return
 
         self._send(404, {"ok": False, "error": "Not found"})

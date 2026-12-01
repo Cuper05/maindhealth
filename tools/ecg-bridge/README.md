@@ -14,6 +14,7 @@ Servicio local en `http://127.0.0.1:3928`.
 - Aquí **no se filtra ni se genera nada**. La limpieza (0.67–40 Hz + notch 60 Hz, banda del manual MD100C) vive en `src/lib/kiosk/ecg-preprocess.ts`.
 - La FC oficial la toma el oxímetro CMS50D+. El byte de estado del aparato (`deviceHr`) es solo diagnóstico.
 - Mínimo de éxito: ≥30 s de muestras con contacto (no-riel), tipificado al registro de 30 s del manual.
+- Si ya hay una lectura, `POST /read` (o `POST /cancel`) **cancela** la anterior y deja empezar otra: no responde 409 «en curso».
 
 ### Decodificación de onda (verificada contra capturas reales)
 
