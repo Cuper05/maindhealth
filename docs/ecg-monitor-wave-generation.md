@@ -9,7 +9,7 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **Límite:** 1 derivación en dedos secos **no diagnostica** (ACC/AHA 2023; VITAL-AF/SAFER: cribado 1L sugiere revisión, no sustituye ECG clínico).
 
-**Gráfica clínica** = trazado limpio real (`selectClinicalEcgStrip` / vivo limpio). El cribado usa la misma señal. Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue siendo inventada y rotulada.
+**Cribado** = señal monitor limpia. **Pantalla** = cirugía automática si SQI &lt; 0.66 + complejo mediano AHA (o paced). Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue inventada y rotulada.
 
 **Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles.
 
@@ -60,9 +60,8 @@ Arma cada trama H+D, valida el checksum (mala o huérfana = se descarta), desemp
 ### 3.2 Limpieza (`src/lib/kiosk/ecg-preprocess.ts` → `cleanEcgSignal`)
 
 1. **Sin contacto**: solo un riel sostenido (0.4 s o más: dedos fuera, o ceros de una pausa de transmisión) sale como hueco (`NaN`), más 40 ms de recuperación del amplificador. Un recorte breve —el ADC toca el riel también con los dedos puestos— se repara y no se anuncia como «sin contacto».
-2. **Pasa-altas 0.67 Hz**, Butterworth orden 2, fase cero → quita la deriva de línea base sin deformar el ST (AHA 2007).
-3. **Notch 60 Hz** (Q = 30), fase cero → red eléctrica.
-4. **Pasa-bajas 40 Hz**, Butterworth orden 4, fase cero → ruido muscular (banda de monitor IEC 60601-2-27).
+2. **Modo monitor** (default / cribado): HP **0.67 Hz** + notch **60 Hz** + LP **40 Hz**, fase cero (IEC 60601-2-27 / AHA).
+3. **Modo cirugía** (`mode: "surgery"` o `narrowToSurgeryBand`): HP **1 Hz** + LP **20 Hz** (Mindray/EDAN Surgery / muscle filter). Solo pantalla cuando SQI &lt; 0.66.
 
 Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que `scipy.signal.sosfiltfilt`). La frecuencia de diseño se corrige para que el −3 dB del conjunto quede en el corte nominal. La implementación se comparó contra SciPy sobre las capturas reales: diferencia RMS de 0.03–0.25 cuentas frente a señales de 74–219 cuentas RMS.
 
@@ -72,11 +71,12 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 - `scanEcgWindows` / `selectBestEcgWindow`: ventanas de 10 s cada 0.5 s; una ventana es **aceptable** si cumple las reglas de factibilidad de Orphanidou, no tiene huecos y su correlación latido-plantilla es ≥ 0.66.
 - `analyzeEcgWave`: la FC y las banderas de ritmo salen **solo de los tramos aceptables**. Si no hay ninguno, no se da FC (`low_confidence`, «trazado con movimiento, sin FC confiable»): con puro artefacto el detector contaría sacudidas como latidos y saldría una «taquicardia» falsa.
 
-### 3.4 Pantalla (revisión / discrepancias)
+### 3.4 Pantalla (paciente) vs cribado
 
-- **En vivo** (`selectLiveClinicalEcgStrip`): últimos 4 s de la señal limpia.
-- **Final** (`selectClinicalEcgStrip`): mejor ventana de 10 s de la señal limpia (Orphanidou / SQI).
-- `buildMeasuredRhythmWave` (ensemble / ECGSYN) queda disponible solo como utilidad auxiliar / demo; **no** es la tira clínica.
+- **Cribado** (`analyzeEcgWave`): siempre sobre señal **monitor** 0.67–40 Hz. No usa cirugía ni plantillas.
+- **En vivo** (`selectLiveDisplayEcgStrip`): últimos 4 s; si SQI &lt; 0.66 → estrecha a **cirugía 1–20 Hz** (Mindray/EDAN). Conserva NaN de contacto.
+- **Final** (`selectDisplayEcgStrip`): misma regla de filtro + **complejo mediano AHA** (`buildMeasuredRhythmWave` ensemble) o paced al RR/SpO₂ si no hay plantilla estable.
+- `selectClinicalEcgStrip` / `selectLiveClinicalEcgStrip` siguen disponibles para revisión de la señal medida sin reconstruir.
 - Cruce de fuentes en `analyzeEcgWave` (+ chips): SpO₂, FC ECG, FC aparato si SQI alto.
 
 ## 4. Lo que se probó sobre las capturas reales y se descartó

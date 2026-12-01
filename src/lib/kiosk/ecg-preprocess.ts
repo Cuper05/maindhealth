@@ -5,12 +5,11 @@
  * sintetiza, promedia ni redibuja ningún latido: lo que sale es lo que midió
  * el sensor, dentro de la banda de un monitor de paciente.
  *
- * Banda (ver docs/ecg-monitor-wave-generation.md):
- *  - Pasa-altas 0.67 Hz de fase cero: límite que AHA/ACCF/HRS 2007 e
- *    IEC 60601-2-27 admiten para filtros digitales sin distorsión de fase
- *    (quita deriva de línea base sin deformar el ST).
- *  - Notch 60 Hz (red eléctrica MX).
- *  - Pasa-bajas 40 Hz: modo «monitor» (0.5/0.67–40 Hz) para ruido muscular.
+ * Bandas (ver docs/ecg-monitor-wave-generation.md):
+ *  - Monitor (IEC 60601-2-27 / AHA): 0.67–40 Hz + notch 60 Hz, fase cero.
+ *  - Cirugía (Mindray/EDAN «Surgery» / muscle filter): 1–20 Hz + notch;
+ *    se usa en pantalla cuando el SQI dice que hay ruido. El cribado sigue
+ *    en modo monitor.
  * Fase cero = pasada ida y vuelta (Kligfield 2007, ref. 41; igual que
  * scipy.signal.filtfilt / NeuroKit2 / BioSPPy).
  */
@@ -18,12 +17,26 @@
 /** Tasa del stream BLE del MD100C_P (medido ~250 Hz; manual cita ADC 500 Hz). */
 export const MD100C_SAMPLE_RATE_HZ = 250;
 
+/** Modo monitor: cribado y señal «oficial» de calidad. */
 export const ECG_FILTER = {
   highpassHz: 0.67,
   lowpassHz: 40,
   notchHz: 60,
   notchQ: 30,
 } as const;
+
+/**
+ * Modo cirugía / muscle (monitores Mindray uMEC / BeneVision, EDAN):
+ * más agresivo contra EMG y deriva; puede aplastar detalle del QRS.
+ */
+export const ECG_SURGERY_FILTER = {
+  highpassHz: 1,
+  lowpassHz: 20,
+  notchHz: 60,
+  notchQ: 30,
+} as const;
+
+export type EcgFilterMode = "monitor" | "surgery";
 
 /** Banda de detección de QRS de Pan & Tompkins (1985). */
 export const QRS_BAND = { lowHz: 5, highHz: 15 } as const;
@@ -50,6 +63,11 @@ export type CleanEcgOptions = {
   sampleRateHz?: number;
   /** "adc12" activa la detección de dedos fuera por saturación del ADC. */
   format?: EcgWaveFormat;
+  /**
+   * monitor (default) = 0.67–40 Hz; surgery = 1–20 Hz.
+   * El cribado del kiosko usa siempre monitor; surgery es para pantalla.
+   */
+  mode?: EcgFilterMode;
 };
 
 type Biquad = {
@@ -289,6 +307,10 @@ function bridgeMasked(raw: number[], mask: boolean[]): number[] {
   return out;
 }
 
+function bandForMode(mode: EcgFilterMode) {
+  return mode === "surgery" ? ECG_SURGERY_FILTER : ECG_FILTER;
+}
+
 /**
  * Señal cruda del sensor → trazo limpio centrado en 0 (mismas unidades ADC,
  * misma longitud). Los tramos sin contacto salen como NaN: se dibujan como
@@ -302,6 +324,7 @@ export function cleanEcgSignal(
   const n = x.length;
   if (n === 0) return [];
   const fs = clampSampleRate(options.sampleRateHz);
+  const band = bandForMode(options.mode ?? "monitor");
 
   if (n < 8) {
     const mean = x.reduce((a, b) => a + b, 0) / n;
@@ -317,19 +340,43 @@ export function cleanEcgSignal(
 
   const nyquist = fs / 2;
   const sections: Biquad[] = [
-    ...zeroPhaseHighpass(fs, ECG_FILTER.highpassHz, 2),
+    ...zeroPhaseHighpass(fs, band.highpassHz, 2),
   ];
-  if (ECG_FILTER.notchHz < nyquist * 0.9) {
-    sections.push(notchSection(fs, ECG_FILTER.notchHz, ECG_FILTER.notchQ));
+  if (band.notchHz < nyquist * 0.9) {
+    sections.push(notchSection(fs, band.notchHz, band.notchQ));
   }
-  if (ECG_FILTER.lowpassHz / zeroPhaseCorrection(4) < nyquist * 0.9) {
-    sections.push(...zeroPhaseLowpass(fs, ECG_FILTER.lowpassHz, 4));
+  if (band.lowpassHz / zeroPhaseCorrection(4) < nyquist * 0.9) {
+    sections.push(...zeroPhaseLowpass(fs, band.lowpassHz, 4));
   }
 
   const y = zeroPhaseFilter(input, sections, Math.round(fs * 2));
   if (mask) {
     for (let i = 0; i < n; i++) if (mask[i]) y[i] = Number.NaN;
   }
+  return y;
+}
+
+/**
+ * Estrecha una señal ya limpia en modo monitor a la banda de cirugía (1–20 Hz).
+ * Conserva NaN (sin contacto). Pensado para pantalla cuando el SQI es bajo:
+ * cascada aproximada de monitor→cirugía sin volver al ADC crudo.
+ */
+export function narrowToSurgeryBand(
+  samples: number[],
+  sampleRateHz?: number,
+): number[] {
+  const fs = clampSampleRate(sampleRateHz);
+  const n = samples.length;
+  if (n < 8) return samples.slice();
+
+  const mask = samples.map((v) => !Number.isFinite(v));
+  const input = samples.map((v, i) => (mask[i] ? 0 : v));
+  const sections: Biquad[] = [
+    ...zeroPhaseHighpass(fs, ECG_SURGERY_FILTER.highpassHz, 2),
+    ...zeroPhaseLowpass(fs, ECG_SURGERY_FILTER.lowpassHz, 4),
+  ];
+  const y = zeroPhaseFilter(input, sections, Math.round(fs * 2));
+  for (let i = 0; i < n; i++) if (mask[i]) y[i] = Number.NaN;
   return y;
 }
 

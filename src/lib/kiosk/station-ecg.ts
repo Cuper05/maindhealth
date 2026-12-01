@@ -1,16 +1,17 @@
 /**
  * Lectura del MD100C_P (BLE) desde 127.0.0.1:3928.
- * El bridge entrega la onda cruda (ADC 12 bits, ~250 Hz BLE). Se limpia para
- * el cribado. La gráfica del paciente se GENERA a partir de esa medición:
- *  1) promedio de latidos reales (ensemble / plantilla AHA) si SQI alcanza;
- *  2) si no, P–QRS–T (lóbulos gaussianos tipo ECGSYN/McSharry) a la FC del
- *     RR mediano medido o del oxímetro.
+ * El bridge entrega la onda cruda (ADC 12 bits, ~250 Hz BLE). Se limpia en
+ * modo monitor para el cribado. La gráfica de pantalla:
+ *  1) si SQI bajo → estrecha a banda «cirugía» 1–20 Hz (Mindray/EDAN);
+ *  2) complejo mediano AHA (ensemble) o P–QRS–T a RR medido (ECGSYN).
  * FC oficial = oxímetro.
  */
 
 import {
   MD100C_SAMPLE_RATE_HZ,
   cleanEcgSignal,
+  narrowToSurgeryBand,
+  type EcgFilterMode,
   type EcgWaveFormat,
 } from "./ecg-preprocess";
 import {
@@ -18,6 +19,12 @@ import {
   detectQrs,
   selectBestEcgWindow,
 } from "./ecg-wave-screen";
+
+/** Orphanidou: por debajo, la pantalla pasa a filtro cirugía. */
+const DISPLAY_SURGERY_SQI = 0.66;
+
+/** ensemble = latidos reales promediados; paced = ECGSYN al RR/FC medidos. */
+export type MeasuredRhythmMode = "ensemble" | "paced";
 
 const BRIDGE_URL = "http://127.0.0.1:3928";
 
@@ -234,6 +241,122 @@ export function selectLiveClinicalEcgStrip(
   return clean.length > need ? clean.slice(-need) : clean;
 }
 
+function pickDisplayFilterMode(
+  cleanMonitor: number[],
+  sampleRateHz: number,
+  windowSec: number,
+): { mode: EcgFilterMode; sqi: number | null; acceptable: boolean } {
+  if (!cleanMonitor.length) {
+    return { mode: "surgery", sqi: null, acceptable: false };
+  }
+  const win = selectBestEcgWindow(cleanMonitor, sampleRateHz, windowSec);
+  const sqi = win.sqi;
+  const ok = win.acceptable && sqi != null && sqi >= DISPLAY_SURGERY_SQI;
+  return {
+    mode: ok ? "monitor" : "surgery",
+    sqi,
+    acceptable: win.acceptable,
+  };
+}
+
+function forDisplayFilter(
+  cleanMonitor: number[],
+  mode: EcgFilterMode,
+  sampleRateHz: number,
+): number[] {
+  return mode === "surgery"
+    ? narrowToSurgeryBand(cleanMonitor, sampleRateHz)
+    : cleanMonitor;
+}
+
+export type DisplayEcgStrip = {
+  samples: number[];
+  /** Banda usada en pantalla (cribado sigue en monitor). */
+  filterMode: EcgFilterMode;
+  /** ensemble = mediano AHA; paced = ECGSYN al RR; raw = solo filtro. */
+  rhythmMode: MeasuredRhythmMode | "raw";
+  sqi: number | null;
+  acceptable: boolean;
+  displayBpm: number | null;
+  beatCount: number;
+};
+
+/**
+ * Tira de PANTALLA: filtro cirugía automático si SQI bajo + complejo mediano
+ * AHA (o paced). El cribado / analyzeEcgWave sigue viendo la señal monitor.
+ */
+export function selectDisplayEcgStrip(
+  cleanMonitor: number[],
+  options: {
+    sampleRateHz?: number;
+    windowSec?: number;
+    fallbackBpm?: number;
+  } = {},
+): DisplayEcgStrip {
+  const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
+  const windowSec = options.windowSec ?? ECG_STRIP_SECONDS;
+  if (!cleanMonitor.length) {
+    return {
+      samples: [],
+      filterMode: "surgery",
+      rhythmMode: "raw",
+      sqi: null,
+      acceptable: false,
+      displayBpm: null,
+      beatCount: 0,
+    };
+  }
+  const picked = pickDisplayFilterMode(cleanMonitor, fs, windowSec);
+  const filtered = forDisplayFilter(cleanMonitor, picked.mode, fs);
+  const built = buildMeasuredRhythmWave(filtered, {
+    sampleRateHz: fs,
+    windowSec,
+    fallbackBpm: options.fallbackBpm,
+  });
+  return {
+    samples: built.samples,
+    filterMode: picked.mode,
+    rhythmMode: built.mode,
+    sqi: picked.sqi,
+    acceptable: picked.acceptable,
+    displayBpm: built.displayBpm,
+    beatCount: built.beatCount,
+  };
+}
+
+/**
+ * En vivo: últimos segundos con cirugía automática si el tramo reciente es
+ * ruidoso. Conserva NaN (contacto). No sustituye por paced: el paciente debe
+ * ver huecos / artefactos mientras mide.
+ */
+export function selectLiveDisplayEcgStrip(
+  cleanMonitor: number[],
+  options: { sampleRateHz?: number; liveSec?: number } = {},
+): { samples: number[]; filterMode: EcgFilterMode } {
+  const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
+  const liveSec = options.liveSec ?? ECG_LIVE_SECONDS;
+  const live = selectLiveClinicalEcgStrip(cleanMonitor, {
+    sampleRateHz: fs,
+    liveSec,
+  });
+  if (!live.length) return { samples: [], filterMode: "surgery" };
+
+  const assessSec = Math.min(
+    10,
+    Math.max(liveSec + 2, cleanMonitor.length / fs),
+  );
+  const need = Math.round(assessSec * fs);
+  const recent =
+    cleanMonitor.length > need
+      ? cleanMonitor.slice(-need)
+      : cleanMonitor;
+  const picked = pickDisplayFilterMode(recent, fs, Math.min(10, assessSec));
+  return {
+    samples: forDisplayFilter(live, picked.mode, fs),
+    filterMode: picked.mode,
+  };
+}
+
 /** Tasa de la onda del botón «Simular lectura (modo demo)». */
 export const DEMO_ECG_SAMPLE_RATE_HZ = MD100C_SAMPLE_RATE_HZ;
 
@@ -347,9 +470,6 @@ function medianRealBeat(
     amp: Math.abs(amp),
   };
 }
-
-/** ensemble = latidos reales promediados; paced = ECGSYN al RR/FC medidos. */
-export type MeasuredRhythmMode = "ensemble" | "paced";
 
 export type MeasuredRhythmWave = {
   samples: number[];
