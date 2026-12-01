@@ -78,9 +78,9 @@ export const ECG_MIN_CONTINUOUS_USEFUL_SEC = 8;
  */
 export const ECG_MIN_RELIABLE_SEC = 8;
 /**
- * Si el byte de FC del MD100C y el oxímetro discrepan tanto, el contacto
- * estaba mal (en capturas limpias coinciden ± unos lpm; en ruinosas el
- * aparato reporta 140–185 con SpO₂ ~70).
+ * Solo informativo / flag `device_hr_mismatch`. NO rechaza la captura:
+ * el byte de FC del MD100C miente con frecuencia aunque el contacto sea
+ * bueno (capturas 15:27–15:28: riel bajo y deviceHr 109–139).
  */
 export const ECG_DEVICE_OX_MAX_DIFF_BPM = 30;
 
@@ -873,8 +873,8 @@ export type EcgAcceptability = {
 
 /**
  * Criterios duros de aceptación post-captura (paso 1 kiosko).
- * Rechaza riel alto, SQI bajo, pocos tramos confiables o FC de aparato
- * absurda vs SpO₂ — no guardar basura como «ECG done».
+ * Rechaza riel alto, SQI bajo o pocos tramos confiables.
+ * La FC del byte de estado del MD100C NO bloquea (es poco fiable).
  */
 export function assessEcgCaptureAcceptability(
   samples: number[] | undefined | null,
@@ -947,19 +947,7 @@ export function assessEcgCaptureAcceptability(
     );
   }
 
-  const ox = screen.oximeterHr;
-  const device = screen.deviceHr;
-  if (
-    ox != null &&
-    device != null &&
-    ox >= 40 &&
-    ox <= 140 &&
-    Math.abs(device - ox) > ECG_DEVICE_OX_MAX_DIFF_BPM
-  ) {
-    return fail(
-      `contacto inestable: FC del aparato ${device} lpm vs SpO₂ ${ox} lpm (máx. ±${ECG_DEVICE_OX_MAX_DIFF_BPM})`,
-    );
-  }
+  // deviceHr vs SpO₂: solo flag en analyzeEcgWave; no rechazar aquí.
 
   return {
     ok: true,

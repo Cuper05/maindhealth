@@ -447,17 +447,17 @@ describe("longestFiniteRunSec + assessEcgCaptureAcceptability", () => {
     expect(accept.usefulSec).toBeGreaterThanOrEqual(ECG_MIN_USEFUL_SEC);
   });
 
-  it("rechaza si FC del aparato discrepa mucho del SpO₂", () => {
+  it("no rechaza solo porque FC del aparato discrepa del SpO₂", () => {
     const sig = cleanRegular(72, 40);
     const screen = analyzeEcgWave(sig, {
       ...pre,
       oximeterHr: 72,
       deviceHr: 72 + ECG_DEVICE_OX_MAX_DIFF_BPM + 5,
     });
-    // Forzar campos de cruce en el screen (analyze ya los pone).
     const accept = assessEcgCaptureAcceptability(sig, screen, FS);
-    expect(accept.ok).toBe(false);
-    expect(accept.reason).toMatch(/aparato|SpO/i);
+    // El byte del MD100C miente a menudo; el gate no debe tumbar una onda buena.
+    expect(accept.ok).toBe(true);
+    expect(screen.flags).toContain("device_hr_mismatch");
   });
 
   it("rechaza SQI bajo aunque haya muchos segundos de contacto", () => {
