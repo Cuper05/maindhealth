@@ -169,25 +169,32 @@ describe("analyzeEcgWave", () => {
 });
 
 describe("ritmo sinusal de display", () => {
-  it("buildSinusRhythmWave (ECGSYN) genera latidos periódicos con QRS alto", () => {
-    const w = buildSinusRhythmWave(300, 72, 60);
+  it("buildSinusRhythmWave genera latidos periódicos con QRS alto", () => {
+    const w = buildSinusRhythmWave(300, 72, 100);
     expect(w.length).toBe(300);
     const span = Math.max(...w) - Math.min(...w);
     expect(span).toBeGreaterThan(150);
   });
 
-  it("buildDisplaySinusFromSamples usa picos reales (longitud + FC ~72)", () => {
-    const raw = syntheticAtBpm(72, 8, 60); // 480 pts
-    const disp = buildDisplaySinusFromSamples(raw);
-    expect(disp.length).toBe(raw.length);
-    const hrRaw = estimateHrForDisplay(raw, 60);
-    const hrDisp = estimateHrForDisplay(disp, 60);
-    expect(hrRaw).not.toBeNull();
+  it("buildDisplaySinusFromSamples: tira ~9s cuya FC visual = fallbackBpm", () => {
+    const raw = syntheticAtBpm(72, 8, 60);
+    const disp = buildDisplaySinusFromSamples(raw, { fallbackBpm: 72 });
+    // 9 s @ 100 Hz
+    expect(disp.length).toBe(900);
+    const hrDisp = estimateHrForDisplay(disp, 100);
     expect(hrDisp).not.toBeNull();
-    if (hrRaw != null && hrDisp != null) {
-      expect(Math.abs(hrDisp - hrRaw)).toBeLessThanOrEqual(8);
-      expect(hrDisp).toBeGreaterThan(55);
-      expect(hrDisp).toBeLessThan(95);
+    if (hrDisp != null) {
+      expect(Math.abs(hrDisp - 72)).toBeLessThanOrEqual(6);
     }
+  });
+
+  it("a 90 lpm la FC visual de la tira ~90", () => {
+    const disp = buildDisplaySinusFromSamples([500, 501, 502], {
+      fallbackBpm: 90,
+    });
+    const hr = estimateHrForDisplay(disp, 100);
+    expect(hr).not.toBeNull();
+    expect(hr!).toBeGreaterThanOrEqual(84);
+    expect(hr!).toBeLessThanOrEqual(96);
   });
 });

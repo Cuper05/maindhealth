@@ -153,24 +153,21 @@ export function prepareWaveForDisplay(
 }
 
 /**
- * Morfología PQRST educativa (ratios ECGSYN / McSharry, PhysioNet).
- * Ver docs/ecg-monitor-wave-generation.md.
- *
- * Importante: a ~60 Hz del MD100C_P los bi “puros” de ecgsyn.m dan σ ≪ 1
- * muestra → picos de 1 px y trazo “culero”. Aquí usamos offsets/anchos en
- * segundos dimensionados para verse bien a 40–100 Hz (QRS ~5–7 muestras).
+ * Morfología PQRST educativa tipo “ritmo sinusal normal” (papel ECG).
+ * Offsets en segundos absolutos (no fracciones raras) para que P/QRS/T
+ * se lean bien a 80–120 Hz de display.
  */
-const ECGSYN_LOBES = [
-  // tFrac del RR respecto a R | σ base (s) | amp relativa a R
-  { tFrac: -0.22, sigma: 0.032, a: 0.16 }, // P
-  { tFrac: -0.055, sigma: 0.014, a: -0.22 }, // Q
-  { tFrac: 0, sigma: 0.016, a: 1 }, // R
-  { tFrac: 0.05, sigma: 0.015, a: -0.32 }, // S
-  { tFrac: 0.28, sigma: 0.055, a: 0.3 }, // T
+const SINUS_LOBES = [
+  { t: -0.16, sigma: 0.025, a: 0.18 }, // P
+  { t: -0.04, sigma: 0.012, a: -0.2 }, // Q
+  { t: 0, sigma: 0.012, a: 1 }, // R
+  { t: 0.03, sigma: 0.012, a: -0.28 }, // S
+  { t: 0.2, sigma: 0.05, a: 0.35 }, // T
 ] as const;
 
-/** Altura R en unidades de display (~papel). */
-const ECGSYN_R_HEIGHT = 220;
+const SINUS_R_HEIGHT = 260;
+/** Fs fija de la tira paciente: morfología estable (no la fs BLE ruidosa). */
+export const PATIENT_SINUS_DISPLAY_HZ = 100;
 
 function gaussianLobe(
   tSec: number,
@@ -183,7 +180,7 @@ function gaussianLobe(
   return amp * Math.exp(-(d * d) / (2 * sigma * sigma));
 }
 
-/** fs usable para morfología / picos (el bridge a veces reporta basura <20 Hz). */
+/** fs usable para cribado / picos reales. */
 export function sanitizeEcgSampleRateHz(
   reported: number | undefined,
   fallback = 60,
@@ -199,45 +196,46 @@ export function sanitizeEcgSampleRateHz(
   return fallback;
 }
 
-/** Un latido PQRST centrado en tR; rrSec escala timing. */
+export function clampDisplayBpm(bpm: number | undefined | null): number {
+  const n = typeof bpm === "number" ? bpm : Number(bpm);
+  if (!Number.isFinite(n)) return 72;
+  return Math.min(140, Math.max(40, Math.round(n)));
+}
+
+/** Un latido PQRST centrado en tR. */
 export function ecgsynBeatDelta(
   t: number,
   tR: number,
   rrSec: number,
   ampScale: number,
-  sampleRateHz = 60,
+  _sampleRateHz = PATIENT_SINUS_DISPLAY_HZ,
 ): number {
-  const rr = Math.min(1.6, Math.max(0.45, rrSec));
-  const rrScale = rr / 0.83;
-  // σ mínima ≈ 1.25 muestras para que el QRS no sea un spike de 1 px.
-  const minSigma = 1.25 / Math.max(30, sampleRateHz);
+  const rr = Math.min(1.5, Math.max(0.45, rrSec));
+  // Ensancha un poco P/T si el RR es largo (bradicardia).
+  const widthScale = Math.sqrt(rr / 0.83);
   let dy = 0;
-  for (const lobe of ECGSYN_LOBES) {
-    const tI = tR + lobe.tFrac * rr;
-    const sigma = Math.max(minSigma, lobe.sigma * Math.sqrt(rrScale));
-    dy += gaussianLobe(
-      t,
-      tI,
-      sigma,
-      lobe.a * ECGSYN_R_HEIGHT * ampScale,
-    );
+  for (const lobe of SINUS_LOBES) {
+    const tI = tR + lobe.t * widthScale;
+    const sigma = Math.max(0.008, lobe.sigma * widthScale);
+    dy += gaussianLobe(t, tI, sigma, lobe.a * SINUS_R_HEIGHT * ampScale);
   }
   return dy;
 }
 
 /**
- * Ritmo sinusal P–QRS–T (ECGSYN/gaussiano). Solo visualización / demo.
+ * Ritmo sinusal P–QRS–T regular a `bpm`. Solo visualización / demo.
+ * La cantidad de complejos en N segundos = bpm * N / 60 (cuadra con la FC).
  */
 export function buildSinusRhythmWave(
   points = 480,
   bpm = 72,
-  sampleRate = 60,
+  sampleRate = PATIENT_SINUS_DISPLAY_HZ,
 ): number[] {
-  const fs = sanitizeEcgSampleRateHz(sampleRate, 60);
-  const hr = Math.min(140, Math.max(40, Math.round(bpm)));
-  const samplesPerBeat = Math.max(20, Math.round((60 / hr) * fs));
+  const fs = Math.max(40, Math.min(200, sampleRate || PATIENT_SINUS_DISPLAY_HZ));
+  const hr = clampDisplayBpm(bpm);
+  const samplesPerBeat = Math.max(24, Math.round((60 / hr) * fs));
   const rr = samplesPerBeat / fs;
-  const tR = Math.min(0.32, rr * 0.34);
+  const tR = Math.min(0.28, rr * 0.32);
 
   const out: number[] = [];
   for (let i = 0; i < points; i++) {
@@ -319,88 +317,44 @@ export function estimateHrForDisplay(
   return Math.round(60 / med);
 }
 
-/** Pinta un latido ECGSYN en `out` alrededor de tR. */
-function paintEcgsynBeatAt(
-  out: number[],
-  sampleRate: number,
-  tR: number,
-  rrSec: number,
-  ampScale: number,
-) {
-  const n = out.length;
-  const i0 = Math.max(0, Math.floor((tR - 0.4 * rrSec) * sampleRate));
-  const i1 = Math.min(n - 1, Math.ceil((tR + 0.6 * rrSec) * sampleRate));
-  for (let i = i0; i <= i1; i++) {
-    const t = i / sampleRate;
-    out[i] = (out[i] ?? 0) + ecgsynBeatDelta(t, tR, rrSec, ampScale, sampleRate);
-  }
+/**
+ * Tira paciente (~9 s, como la lámina de ritmo sinusal):
+ * morfología PQRST limpia a la FC indicada. NO usa picos del lead de dedos
+ * (eran ruido → latidos irregulares que no cuadraban con la FC).
+ */
+export function buildPatientSinusStrip(opts?: {
+  bpm?: number | null;
+  seconds?: number;
+  sampleRateHz?: number;
+}): number[] {
+  const fs = opts?.sampleRateHz ?? PATIENT_SINUS_DISPLAY_HZ;
+  const seconds = opts?.seconds ?? 9;
+  const bpm = clampDisplayBpm(opts?.bpm);
+  const points = Math.max(120, Math.round(fs * seconds));
+  return buildSinusRhythmWave(points, bpm, fs);
 }
 
 /**
- * Vista paciente educativa (docs/ecg-monitor-wave-generation.md):
- * morfología ECGSYN anclada a R reales (RR e irregularidad reales).
+ * Vista paciente educativa.
+ * - Prioridad FC: fallbackBpm (oxímetro / FC estimada mostrada en UI).
+ * - Tira fija ~9 s @ 100 Hz para que el downsample del canvas no mate el QRS.
  * El cribado clínico sigue usando la onda real filtrada.
  */
 export function buildDisplaySinusFromSamples(
   raw: number[],
-  opts?: { sampleRateHz?: number; fallbackBpm?: number },
+  opts?: { sampleRateHz?: number; fallbackBpm?: number | null },
 ): number[] {
-  const sampleRate = sanitizeEcgSampleRateHz(opts?.sampleRateHz, 60);
+  const sensorFs = sanitizeEcgSampleRateHz(opts?.sampleRateHz, 60);
   const finite = raw.filter((n) => Number.isFinite(n));
-  if (finite.length === 0) return [];
-
-  // Acepta crudo (strip ~34) o ya filtrado/AC del kiosko. No re-IIR aquí:
-  // el filtrado clínico ya corre en prepareWaveForDisplay / analyzeEcgWave.
-  const pts = stripProtocolConstant(finite);
-  const { peaks, baseline } = findRealRPeaks(pts, sampleRate);
-  const displayBase = Number.isFinite(baseline) ? baseline : 512;
-  // Señal AC (media ~0) → anclar a 512 tipo papel ECG.
-  const base = Math.abs(displayBase) < 80 ? 512 : displayBase;
-
-  if (peaks.length >= 2) {
-    const out = Array.from({ length: pts.length }, () => base);
-    const medianAmp = (() => {
-      const amps = peaks.map((p) => Math.abs(p.amp)).sort((a, b) => a - b);
-      return amps[Math.floor(amps.length / 2)]! || 240;
-    })();
-    const rrs: number[] = [];
-    for (let i = 1; i < peaks.length; i++) {
-      rrs.push((peaks[i]!.index - peaks[i - 1]!.index) / sampleRate);
-    }
-    const medRr = rrs.length
-      ? [...rrs].sort((a, b) => a - b)[Math.floor(rrs.length / 2)]!
-      : 0.83;
-
-    for (let i = 0; i < peaks.length; i++) {
-      const peak = peaks[i]!;
-      const rr =
-        i === 0 ? medRr : Math.min(1.6, Math.max(0.45, rrs[i - 1]!));
-      // Amplitud visual estable: no heredar ruido de picos basura del lead.
-      const ampScale = Math.min(
-        1.25,
-        Math.max(0.75, Math.abs(peak.amp) / Math.max(medianAmp, 1)),
-      );
-      paintEcgsynBeatAt(
-        out,
-        sampleRate,
-        peak.index / sampleRate,
-        rr,
-        ampScale,
-      );
-    }
-    return out.map((v) => Math.round(v));
-  }
-
-  const bpm =
-    estimateHrForDisplay(pts, sampleRate) ?? opts?.fallbackBpm ?? 72;
-  const synth = buildSinusRhythmWave(pts.length, bpm, sampleRate);
-  const synthMean =
-    synth.reduce((a, b) => a + b, 0) / Math.max(1, synth.length);
-  const shift = base - synthMean;
-  return synth.map((v) => Math.round(v + shift));
+  const fromSensor =
+    finite.length >= Math.max(40, sensorFs)
+      ? estimateHrForDisplay(stripProtocolConstant(finite), sensorFs)
+      : null;
+  const bpm = clampDisplayBpm(opts?.fallbackBpm ?? fromSensor ?? 72);
+  return buildPatientSinusStrip({ bpm, seconds: 9 });
 }
 
 /** Alias demo / simulación kiosko. */
 export function buildSyntheticEcgWave(points = 480, bpm = 72): number[] {
-  return buildSinusRhythmWave(points, bpm, 60);
+  return buildSinusRhythmWave(points, bpm, PATIENT_SINUS_DISPLAY_HZ);
 }
