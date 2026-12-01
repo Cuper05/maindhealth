@@ -4,6 +4,11 @@ import {
   TEMPLATE_SQI_ACCEPTABLE,
   analyzeEcgWave,
   assessLiveEcgContact,
+  assessEcgCaptureAcceptability,
+  longestFiniteRunSec,
+  ECG_MIN_CONTINUOUS_USEFUL_SEC,
+  ECG_MIN_USEFUL_SEC,
+  ECG_MAX_LEAD_OFF_FRAC,
   assessRrIrregularity,
   beatTemplateSqi,
   detectQrs,
@@ -312,54 +317,55 @@ describe("assessRrIrregularity", () => {
 });
 
 describe("assessLiveEcgContact", () => {
-  it("sin datos aún → esperando", () => {
-    expect(assessLiveEcgContact([], pre).message).toMatch(/Esperando/);
+  it("sin datos aún → esperando + INOP", () => {
+    const live = assessLiveEcgContact([], pre);
+    expect(live.message).toMatch(/Esperando/);
+    expect(live.inop).toBe(true);
   });
 
-  it("dedos fuera ahora mismo → sin contacto", () => {
+  it("dedos fuera ahora mismo → INOP sin contacto", () => {
     const sig = cleanRegular(72, 15);
     for (let i = sig.length - FS; i < sig.length; i++) sig[i] = Number.NaN;
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
-    expect(live.message).toMatch(/Sin contacto/);
+    expect(live.inop).toBe(true);
+    expect(live.message).toMatch(/No se puede analizar el ECG/);
+    expect(live.message).toMatch(/sin contacto/i);
   });
 
-  it("saturación reciente (ADC a riel) → pide aflojar, no solo «sin contacto»", () => {
+  it("saturación reciente (ADC a riel) → INOP pide aflojar", () => {
     const sig = cleanRegular(72, 15);
-    // Último medio segundo: ~80 % huecos (apretar de más).
-    for (let i = sig.length - Math.round(FS * 0.5); i < sig.length; i++) {
-      if (i % 5 !== 0) sig[i] = Number.NaN;
-    }
+    // Último medio segundo: ~50 % huecos (saturación intermitente).
+    for (let i = sig.length - FS; i < sig.length; i += 2) sig[i] = Number.NaN;
     const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("poor");
-    expect(live.message).toMatch(/presión|afloje|sin apretar/i);
+    expect(live.inop).toBe(true);
+    expect(live.message).toMatch(/satura|sin apretar/i);
   });
 
-  it("señal quieta → buena señal con FC", () => {
+  it("señal quieta → buena señal con FC (sin INOP)", () => {
     const live = assessLiveEcgContact(cleanRegular(72, 20), pre);
     expect(live.quality).toBe("good");
+    expect(live.inop).toBe(false);
     expect(live.message).toMatch(/Buena señal/);
     expect(live.message).toMatch(/FC est\. ~7[0-4] lpm/);
   });
 
-  it("movimiento puro → no marca «Buena señal»", () => {
+  it("movimiento → INOP, pide quietud y no muestra FC", () => {
     const live = assessLiveEcgContact(cleanMotion(20, 23), pre);
     expect(live.quality).not.toBe("good");
-    expect(live.message).not.toMatch(/^Buena señal/);
+    expect(live.inop).toBe(true);
+    expect(live.message).toMatch(/No se puede analizar el ECG/);
+    expect(live.message).not.toMatch(/FC est/);
   });
 
   it("reacciona a lo reciente: tras moverse, 12 s quietos ya cuentan", () => {
     const quiet = beatsAt(regularRTimes(72, 12), 12);
     const raw = [...motionArtifact(8, 5), ...quiet].map((v) => Math.round(ADC_MID + v));
     const sig = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
-    expect(assessLiveEcgContact(sig, pre).quality).toBe("good");
-  });
-
-  it("latidos reales con SQI de electrodo seco no se etiquetan como movimiento", () => {
-    const live = assessLiveEcgContact(cleanRegular(72, 20), pre);
+    const live = assessLiveEcgContact(sig, pre);
     expect(live.quality).toBe("good");
-    expect(live.message).toMatch(/Buena señal/);
-    expect(live.message).not.toMatch(/movimiento/);
+    expect(live.inop).toBe(false);
   });
 });
 
@@ -389,13 +395,53 @@ describe("selectDisplayEcgStrip (cirugía auto + mediano AHA)", () => {
     expect(strip.samples.length).toBe(ECG_STRIP_SECONDS * FS);
   });
 
-  it("en vivo con buen contacto usa monitor y conserva longitud", () => {
+  it("en vivo con buen contacto usa ensemble/paced (no scribble crudo)", () => {
     const live = selectLiveDisplayEcgStrip(cleanRegular(72, 20), {
       sampleRateHz: FS,
       liveSec: 4,
+      fallbackBpm: 72,
     });
     expect(live.samples.length).toBe(4 * FS);
     expect(live.filterMode).toBe("monitor");
+    expect(["ensemble", "paced"]).toContain(live.rhythmMode);
+    expect(live.sqi).not.toBeNull();
+    expect(detectQrs(live.samples, FS).length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe("longestFiniteRunSec + assessEcgCaptureAcceptability", () => {
+  it("mide el tramo continuo más largo", () => {
+    const sig = cleanRegular(72, 12);
+    // 2 s de hueco en medio.
+    for (let i = 5 * FS; i < 7 * FS; i++) sig[i] = Number.NaN;
+    expect(longestFiniteRunSec(sig, FS)).toBeCloseTo(5, 1);
+  });
+
+  it("rechaza lead-off alto o tramo continuo corto", () => {
+    const short = cleanRegular(72, 40);
+    // Deja solo ~3 s continuos útiles y el resto NaN → rail alto.
+    for (let i = 3 * FS; i < short.length; i++) short[i] = Number.NaN;
+    const screen = analyzeEcgWave(short, pre);
+    const accept = assessEcgCaptureAcceptability(short, screen, FS);
+    expect(accept.ok).toBe(false);
+    expect(accept.continuousUsefulSec).toBeLessThan(ECG_MIN_CONTINUOUS_USEFUL_SEC);
+    expect(
+      accept.leadOffFraction > ECG_MAX_LEAD_OFF_FRAC ||
+        accept.continuousUsefulSec < ECG_MIN_CONTINUOUS_USEFUL_SEC ||
+        accept.usefulSec < ECG_MIN_USEFUL_SEC,
+    ).toBe(true);
+  });
+
+  it("acepta señal quieta larga con FC", () => {
+    const sig = cleanRegular(72, 40);
+    const screen = analyzeEcgWave(sig, pre);
+    const accept = assessEcgCaptureAcceptability(sig, screen, FS);
+    expect(screen.estimatedHr).not.toBeNull();
+    expect(accept.ok).toBe(true);
+    expect(accept.continuousUsefulSec).toBeGreaterThanOrEqual(
+      ECG_MIN_CONTINUOUS_USEFUL_SEC,
+    );
+    expect(accept.usefulSec).toBeGreaterThanOrEqual(ECG_MIN_USEFUL_SEC);
   });
 });
 

@@ -53,9 +53,17 @@ export const TEMPERATURE_VOICE_STEPS = [
 
 export const ECG_VOICE_STEPS = [
   "Paso cinco: electrocardiograma.",
-  "Encienda el aparato MD100C_P.",
-  "Toque Leer ECG. Dedos firmes en las placas, sin apretar; brazos relajados.",
+  "Encienda el MD100C_P. Si las placas están sucias, límpielas; si la piel está muy seca, humedezca un poco los dedos.",
+  "Toque Leer electrocardiograma. Dedos firmes en las placas, sin apretar.",
+  "Manos apoyadas, brazos relajados, sin hablar ni moverse.",
   "Mantenga el contacto un minuto y medio; luego toque Ya terminó.",
+] as const;
+
+/** Checklist táctil del manual ChoiceMMed (antes / durante la medición). */
+export const ECG_CONTACT_CHECKLIST = [
+  "No apriete las placas (manual: contacto firme sin presión).",
+  "Piel muy seca → humedezca un poco; piel mojada o con sudor → seque antes.",
+  "Quédese quieto: manos apoyadas, sin hablar ni tensar los brazos.",
 ] as const;
 
 /** Frases humanas por paso — guía hablada del kiosko táctil. */

@@ -20,8 +20,8 @@ import {
   selectBestEcgWindow,
 } from "./ecg-wave-screen";
 
-/** Por debajo, la pantalla pasa a filtro cirugía (electrodo seco / kiosko). */
-const DISPLAY_SURGERY_SQI = 0.5;
+/** Orphanidou: por debajo, la pantalla pasa a filtro cirugía. */
+const DISPLAY_SURGERY_SQI = 0.66;
 
 /** ensemble = latidos reales promediados; paced = ECGSYN al RR/FC medidos. */
 export type MeasuredRhythmMode = "ensemble" | "paced";
@@ -341,21 +341,33 @@ export function selectDisplayEcgStrip(
 }
 
 /**
- * En vivo: últimos segundos con cirugía automática si el tramo reciente es
- * ruidoso. Conserva NaN (contacto). No sustituye por paced: el paciente debe
- * ver huecos / artefactos mientras mide.
+ * En vivo con SQI bueno: mismo pipeline de pantalla (ensemble / paced) sobre
+ * los últimos segundos. Si el tramo es ruidoso, estrecha a cirugía sobre la
+ * señal real (el kiosko suele ocultar esto con INOP).
  */
 export function selectLiveDisplayEcgStrip(
   cleanMonitor: number[],
-  options: { sampleRateHz?: number; liveSec?: number } = {},
-): { samples: number[]; filterMode: EcgFilterMode } {
+  options: {
+    sampleRateHz?: number;
+    liveSec?: number;
+    fallbackBpm?: number;
+  } = {},
+): {
+  samples: number[];
+  filterMode: EcgFilterMode;
+  rhythmMode: MeasuredRhythmMode | "raw";
+  sqi: number | null;
+} {
   const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
   const liveSec = options.liveSec ?? ECG_LIVE_SECONDS;
-  const live = selectLiveClinicalEcgStrip(cleanMonitor, {
-    sampleRateHz: fs,
-    liveSec,
-  });
-  if (!live.length) return { samples: [], filterMode: "surgery" };
+  if (!cleanMonitor.length) {
+    return {
+      samples: [],
+      filterMode: "surgery",
+      rhythmMode: "raw",
+      sqi: null,
+    };
+  }
 
   const assessSec = Math.min(
     10,
@@ -367,9 +379,32 @@ export function selectLiveDisplayEcgStrip(
       ? cleanMonitor.slice(-need)
       : cleanMonitor;
   const picked = pickDisplayFilterMode(recent, fs, Math.min(10, assessSec));
+  const filtered = forDisplayFilter(recent, picked.mode, fs);
+
+  // SQI aceptable → dibujar complejo mediano / paced (onda limpia y regular).
+  if (picked.acceptable && picked.sqi != null && picked.sqi >= DISPLAY_SURGERY_SQI) {
+    const built = buildMeasuredRhythmWave(filtered, {
+      sampleRateHz: fs,
+      windowSec: liveSec,
+      fallbackBpm: options.fallbackBpm,
+    });
+    return {
+      samples: built.samples,
+      filterMode: picked.mode,
+      rhythmMode: built.mode,
+      sqi: picked.sqi,
+    };
+  }
+
+  const live = selectLiveClinicalEcgStrip(filtered, {
+    sampleRateHz: fs,
+    liveSec,
+  });
   return {
-    samples: forDisplayFilter(live, picked.mode, fs),
+    samples: live,
     filterMode: picked.mode,
+    rhythmMode: "raw",
+    sqi: picked.sqi,
   };
 }
 

@@ -20,6 +20,7 @@ import {
 import { MD100C_SAMPLE_RATE_HZ } from "@/lib/kiosk/ecg-preprocess";
 import {
   analyzeEcgWave,
+  assessEcgCaptureAcceptability,
   assessLiveEcgContact,
   ecgFlagsToCsv,
 } from "@/lib/kiosk/ecg-wave-screen";
@@ -66,6 +67,7 @@ import {
   OXYGEN_VOICE_STEPS,
   TEMPERATURE_VOICE_STEPS,
   ECG_VOICE_STEPS,
+  ECG_CONTACT_CHECKLIST,
   speakKiosk,
   speakKioskError,
   stopKioskVoice,
@@ -375,6 +377,11 @@ export function PatientKioskWizard() {
   const tempCaptureLock = useRef(false);
   const [ecgStatusMsg, setEcgStatusMsg] = useState<string>("");
   const [ecgCapturing, setEcgCapturing] = useState(false);
+  /**
+   * INOP en vivo (Philips «Cannot analyze ECG»): no dibujar onda ruidosa.
+   * Se actualiza con assessLiveEcgContact durante la captura.
+   */
+  const [ecgLiveInop, setEcgLiveInop] = useState(true);
   /** Señal limpia del sensor (cribado). La gráfica se arma a partir de ella. */
   const [ecgWave, setEcgWave] = useState<number[]>([]);
   const [ecgSampleRateHz, setEcgSampleRateHz] = useState<number>(
@@ -390,16 +397,22 @@ export function PatientKioskWizard() {
     if (Number.isFinite(est) && est > 0) return est;
     return 72;
   }, [vitalsDraft.heartRate, vitalsDraft.ecgEstimatedHr]);
-  /** En vivo: filtro cirugía si hay ruido; conserva huecos de contacto. */
+  /** En vivo: ensemble/paced si SQI bueno; si no, crudo filtrado (INOP lo oculta). */
   const ecgLiveDisplay = useMemo(() => {
     if (!ecgCapturing || ecgWave.length === 0) {
-      return { samples: [] as number[], filterMode: "surgery" as const };
+      return {
+        samples: [] as number[],
+        filterMode: "surgery" as const,
+        rhythmMode: "raw" as const,
+        sqi: null as number | null,
+      };
     }
     return selectLiveDisplayEcgStrip(ecgWave, {
       sampleRateHz: ecgSampleRateHz,
       liveSec: ECG_LIVE_SECONDS,
+      fallbackBpm: ecgFallbackBpm,
     });
-  }, [ecgCapturing, ecgWave, ecgSampleRateHz]);
+  }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
   /** Tira final: cirugía auto + complejo mediano AHA (cribado sigue en monitor). */
   const ecgStripDisplay = useMemo(() => {
     if (ecgCapturing || ecgWave.length === 0) {
@@ -1661,6 +1674,7 @@ export function PatientKioskWizard() {
     setError(null);
     setEcgCapturing(true);
     setEcgWave([]);
+    setEcgLiveInop(true);
     setEcgIsDemo(false);
     setDeviceStatus("reading");
     setEcgStatusMsg("Conectando al MD100C_P. Dedos en las placas…");
@@ -1675,8 +1689,10 @@ export function PatientKioskWizard() {
             sampleRateHz: progress.sampleRateHz,
             alreadyPreprocessed: true,
           });
+          setEcgLiveInop(live.inop);
           setEcgStatusMsg(live.message);
         } else if (progress.message) {
+          setEcgLiveInop(true);
           setEcgStatusMsg(progress.message);
         }
       });
@@ -1692,22 +1708,20 @@ export function PatientKioskWizard() {
         alreadyPreprocessed: true,
       });
 
-      const usefulSec =
-        wave.filter((v) => Number.isFinite(v)).length / sample.sampleRateHz;
-      // low_confidence solo no basta para rechazar: en electrodo seco es frecuente
-      // aunque haya QRS y FC usable. Pedimos FC + tiempo útil + no demasiado lead-off.
-      const unreliable =
-        screen.quality === "poor" ||
-        screen.flags.includes("poor_signal") ||
-        screen.estimatedHr == null ||
-        screen.leadOffFraction > 0.4 ||
-        usefulSec < 30;
-      if (unreliable) {
+      const accept = assessEcgCaptureAcceptability(
+        wave,
+        screen,
+        sample.sampleRateHz,
+      );
+      if (!accept.ok) {
         const tip =
-          "Repita: dedos firmes sin apretar, brazos relajados ≥30 s; si la piel está seca, humedezca. Tras Lead-off, vuelva a medir.";
-        const msg = screen.summaryEs
-          ? `${screen.summaryEs}. ${tip}`
-          : `Señal no confiable. ${tip}`;
+          "Repita: dedos firmes sin apretar, brazos relajados ≥30 s seguidos; si la piel está seca, humedezca. Tras Lead-off, vuelva a medir.";
+        const detail =
+          accept.reason?.trim() ||
+          screen.summaryEs?.trim() ||
+          "señal con movimiento o contacto inestable";
+        const msg = `No se puede analizar el ECG (INOP): ${detail}. ${tip}`;
+        setEcgLiveInop(true);
         setEcgStatusMsg(msg);
         setError(msg);
         setDeviceStatus("retry");
@@ -1727,10 +1741,12 @@ export function PatientKioskWizard() {
       setVitalsDraft((prev) => ({ ...prev, ...patch }));
       await kioskApi.patchVitals(patch, "done");
       setDeviceStatus("done");
+      setEcgLiveInop(false);
       setEcgStatusMsg(screen.summaryEs);
     } catch (err) {
       setDeviceStatus("retry");
       const msg = err instanceof Error ? err.message : "No se pudo leer el ECG";
+      setEcgLiveInop(true);
       setEcgStatusMsg(msg);
       setError(msg);
     } finally {
@@ -3211,6 +3227,7 @@ export function PatientKioskWizard() {
           title="Electrocardiograma"
           instruction=""
           steps={[...ECG_VOICE_STEPS]}
+          tips={[...ECG_CONTACT_CHECKLIST]}
           illustration="ecg"
           deviceStatus={resolveVitalUiStatus(deviceStatus, Boolean(vitalsDraft.ecgStatus))}
           referenceRanges={[VITAL_RANGE_COPY.ecg, VITAL_RANGE_COPY.ecgHr]}
@@ -3231,31 +3248,54 @@ export function PatientKioskWizard() {
               ? undefined
               : vitalsDraft.ecgStatus === "skipped"
                 ? "ECG omitido"
-                : "Toque Leer electrocardiograma y ponga los dedos en las placas del MD100C_P")
+                : "Revise el checklist y toque Leer electrocardiograma")
           }
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
           capturingLabel="Ya terminó"
-          captureHelp="Encienda el MD100C_P. Contacto suave (sin apretar: si aprieta, el sensor se satura y parece ruido). Manos apoyadas, sin hablar. Si la piel está muy seca, humedezca un poco. Ideal ~1.5 min (mín. ~30 s; luego Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
+          captureHelp="Ideal ~1.5 min (mín. ~30 s seguidos con contacto; luego Ya terminó). El pulso lo toma el oxímetro. El cribado no es diagnóstico."
           capturing={ecgCapturing}
           captureCanConfirm
           hideGuideWhenReading
           illustrationSlot={
             ecgCapturing ? (
-              <EcgWaveform
-                samples={ecgLiveDisplay.samples}
-                live
-                liveWindow={Math.round(ecgSampleRateHz * ECG_LIVE_SECONDS)}
-                sampleRateHz={ecgSampleRateHz}
-                height={260}
-                className="min-h-0 flex-1"
-                label={
-                  ecgLiveDisplay.filterMode === "surgery"
-                    ? "ECG en vivo · filtro cirugía (ruido)"
-                    : "ECG en vivo · filtro monitor"
-                }
-                variant="paper"
-              />
+              ecgLiveInop ? (
+                <div
+                  className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 rounded-2xl border-2 border-amber-400/80 bg-amber-50 px-6 py-8 text-center"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <p className="text-xs font-semibold uppercase tracking-[0.18em] text-amber-800">
+                    INOP
+                  </p>
+                  <p className="max-w-md text-xl font-semibold leading-snug text-amber-950 xl:text-2xl">
+                    No se puede analizar el ECG
+                  </p>
+                  <p className="max-w-lg text-base leading-relaxed text-amber-900/90 xl:text-lg">
+                    Demasiado movimiento o mal contacto. Quédese quieto, manos
+                    apoyadas, dedos firmes sin apretar.
+                  </p>
+                </div>
+              ) : (
+                <EcgWaveform
+                  samples={ecgLiveDisplay.samples}
+                  live={ecgLiveDisplay.rhythmMode === "raw"}
+                  liveWindow={Math.round(ecgSampleRateHz * ECG_LIVE_SECONDS)}
+                  sampleRateHz={ecgSampleRateHz}
+                  height={260}
+                  className="min-h-0 flex-1"
+                  label={
+                    ecgLiveDisplay.rhythmMode === "ensemble"
+                      ? "ECG en vivo · complejo mediano"
+                      : ecgLiveDisplay.rhythmMode === "paced"
+                        ? "ECG en vivo · ritmo estimado"
+                        : ecgLiveDisplay.filterMode === "surgery"
+                          ? "ECG en vivo · filtro cirugía (ruido)"
+                          : "ECG en vivo · filtro monitor"
+                  }
+                  variant="paper"
+                />
+              )
             ) : undefined
           }
           extra={
@@ -3312,7 +3352,11 @@ export function PatientKioskWizard() {
                 ) : null}
               </div>
             ) : ecgCapturing && ecgStatusMsg ? (
-              <p className="shrink-0 text-center text-base font-medium text-teal-800 xl:text-lg">
+              <p
+                className={`shrink-0 text-center text-base font-medium xl:text-lg ${
+                  ecgLiveInop ? "text-amber-900" : "text-teal-800"
+                }`}
+              >
                 {ecgStatusMsg}
               </p>
             ) : null
