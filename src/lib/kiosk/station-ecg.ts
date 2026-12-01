@@ -4,6 +4,7 @@
  */
 
 import {
+  kalmanFilterEcg,
   preprocessEcgWave,
   stripProtocolConstant,
 } from "./ecg-preprocess";
@@ -484,11 +485,195 @@ export function buildDisplaySinusFromSamples(
   raw: number[],
   opts?: { sampleRateHz?: number; fallbackBpm?: number | null },
 ): number[] {
-  return buildMeasuredSinusWave(raw, {
+  return interpretAsSinusRhythmWave(raw, {
     sampleRateHz: opts?.sampleRateHz,
     fallbackBpm: opts?.fallbackBpm,
     windowSec: 9,
+    alreadyPreprocessed: true,
   });
+}
+
+/**
+ * Promedia latidos reales alineados al R (ensemble average).
+ * Si el SNR del lead de dedos alcanza, la morfología media ya se ve “sinusal”.
+ */
+export function buildEnsembleBeatTemplate(
+  samples: number[],
+  peaks: DisplayPeak[],
+  sampleRate: number,
+): { template: number[]; pre: number; post: number } | null {
+  const pre = Math.max(8, Math.round(sampleRate * 0.22));
+  const post = Math.max(12, Math.round(sampleRate * 0.45));
+  const len = pre + post + 1;
+  const acc = new Array<number>(len).fill(0);
+  let count = 0;
+  for (const p of peaks) {
+    if (p.index < pre || p.index + post >= samples.length) continue;
+    let sum = 0;
+    for (let i = p.index - pre; i <= p.index + post; i++) sum += samples[i]!;
+    const mean = sum / len;
+    for (let k = 0; k < len; k++) {
+      acc[k]! += samples[p.index - pre + k]! - mean;
+    }
+    count += 1;
+  }
+  if (count < 5) return null;
+  return {
+    template: acc.map((v) => v / count),
+    pre,
+    post,
+  };
+}
+
+function ensembleLooksSinusoidal(
+  template: number[],
+  pre: number,
+): boolean {
+  if (template.length < 16) return false;
+  const r = template[pre]!;
+  // R debe ser el máximo claro del latido.
+  let max = -Infinity;
+  let maxI = 0;
+  for (let i = 0; i < template.length; i++) {
+    if (template[i]! > max) {
+      max = template[i]!;
+      maxI = i;
+    }
+  }
+  if (Math.abs(maxI - pre) > 3) return false;
+  if (!(r > 8) || !(max > 8)) return false;
+  const span = Math.max(...template) - Math.min(...template);
+  return span > 20 && max > span * 0.35;
+}
+
+function paintTemplateBeatAt(
+  out: number[],
+  displayFs: number,
+  tR: number,
+  template: number[],
+  pre: number,
+  sensorFs: number,
+  ampScale: number,
+) {
+  // Remuestrea el template (sensor Hz) sobre el buffer de display.
+  const t0 = tR - pre / sensorFs;
+  const t1 = tR + (template.length - 1 - pre) / sensorFs;
+  const i0 = Math.max(0, Math.floor(t0 * displayFs));
+  const i1 = Math.min(out.length - 1, Math.ceil(t1 * displayFs));
+  for (let i = i0; i <= i1; i++) {
+    const t = i / displayFs;
+    const rel = (t - tR) * sensorFs + pre;
+    if (rel < 0 || rel > template.length - 1) continue;
+    const a = Math.floor(rel);
+    const b = Math.min(template.length - 1, a + 1);
+    const frac = rel - a;
+    const v = template[a]! * (1 - frac) + template[b]! * frac;
+    out[i] = (out[i] ?? 512) + v * ampScale;
+  }
+}
+
+export type InterpretSinusOpts = {
+  sampleRateHz?: number;
+  fallbackBpm?: number | null;
+  windowSec?: number;
+  displayHz?: number;
+  alreadyPreprocessed?: boolean;
+};
+
+/**
+ * Interpreta la medición real como ritmo sinusal legible:
+ * 1) Kalman + detección R (señal real)
+ * 2) Ensemble average de latidos reales si se ve PQRST
+ * 3) Si no, morfología ECGSYN anclada a los mismos R/RR reales
+ *
+ * No es diagnóstico: es reconstrucción visual del ritmo detectado.
+ */
+export function interpretAsSinusRhythmWave(
+  raw: number[],
+  opts: InterpretSinusOpts = {},
+): number[] {
+  const sensorFs = sanitizeEcgSampleRateHz(opts.sampleRateHz, 125);
+  const displayFs = opts.displayHz ?? PATIENT_SINUS_DISPLAY_HZ;
+  const finite = raw.filter((n) => Number.isFinite(n));
+  if (!finite.length) return [];
+
+  const bpmFallback = clampDisplayBpm(opts.fallbackBpm ?? 72);
+  const outSecHint = Math.max(2, opts.windowSec ?? 9);
+
+  let pts = opts.alreadyPreprocessed
+    ? finite.slice()
+    : preprocessEcgWave(finite, { sampleRateHz: sensorFs });
+  if (pts.length < 8) {
+    return buildPatientSinusStrip({
+      bpm: bpmFallback,
+      seconds: outSecHint,
+      sampleRateHz: displayFs,
+    });
+  }
+
+  // Limpieza extra para estabilizar R (sigue siendo la señal medida).
+  pts = kalmanFilterEcg(pts, {
+    sampleRateHz: sensorFs,
+    smooth: true,
+  });
+
+  const windowSec = opts.windowSec;
+  if (windowSec && windowSec > 0 && pts.length > sensorFs * windowSec) {
+    pts = pts.slice(-Math.round(sensorFs * windowSec));
+  }
+
+  const { peaks } = findRealRPeaks(pts, sensorFs);
+  const measuredHr = hrFromPeaks(peaks, sensorFs);
+  const bpm = clampDisplayBpm(opts.fallbackBpm ?? measuredHr ?? 72);
+  const durationSec = pts.length / Math.max(1, sensorFs);
+  const outSec = Math.max(2, windowSec ?? Math.min(9, Math.max(4, durationSec)));
+  const nOut = Math.max(120, Math.round(displayFs * outSec));
+
+  if (peaks.length < 2) {
+    return buildPatientSinusLive({
+      bpm,
+      elapsedSec: finite.length / Math.max(1, sensorFs),
+      windowSec: outSec,
+      sampleRateHz: displayFs,
+    });
+  }
+
+  const rrs: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    rrs.push((peaks[i]!.index - peaks[i - 1]!.index) / sensorFs);
+  }
+  const medRr = rrs.length ? medianOf(rrs) : 60 / bpm;
+  const base = 512;
+  const out = Array.from({ length: nOut }, () => base);
+
+  const ens = buildEnsembleBeatTemplate(pts, peaks, sensorFs);
+  if (ens && ensembleLooksSinusoidal(ens.template, ens.pre)) {
+    // Normalizar amplitud R del ensemble a ~220 u.
+    const rAmp = Math.max(1, Math.abs(ens.template[ens.pre]!));
+    const ampScale = Math.min(2.2, Math.max(0.7, 220 / rAmp));
+    for (let i = 0; i < peaks.length; i++) {
+      const tR = peaks[i]!.index / sensorFs;
+      paintTemplateBeatAt(
+        out,
+        displayFs,
+        tR,
+        ens.template,
+        ens.pre,
+        sensorFs,
+        ampScale,
+      );
+    }
+    return out.map((v) => Math.round(v));
+  }
+
+  // Modelo sinusal (ECGSYN) anclado a R/RR reales de la medición.
+  for (let i = 0; i < peaks.length; i++) {
+    const tR = peaks[i]!.index / sensorFs;
+    const rr =
+      i === 0 ? medRr : Math.min(1.5, Math.max(0.45, rrs[i - 1]!));
+    paintEcgsynBeatAt(out, displayFs, tR, rr, 1);
+  }
+  return out.map((v) => Math.round(v));
 }
 
 /** Alias demo / simulación kiosko. */

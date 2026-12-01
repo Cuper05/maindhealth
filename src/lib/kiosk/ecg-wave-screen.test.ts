@@ -8,6 +8,7 @@ import {
   buildSyntheticEcgWave,
   estimateHrForDisplay,
   findRealRPeaks,
+  interpretAsSinusRhythmWave,
   stripProtocolConstant,
 } from "./station-ecg";
 
@@ -242,5 +243,23 @@ describe("ritmo sinusal de display", () => {
     const b = buildPatientSinusLive({ bpm: 72, elapsedSec: 8, windowSec: 3 });
     expect(a.length).toBe(b.length);
     expect(a.some((v, i) => v !== b[i])).toBe(true);
+  });
+
+  it("interpretAsSinusRhythmWave produce PQRST legible ~72 desde medición", () => {
+    const raw = syntheticAtBpm(72, 15, 60);
+    const disp = interpretAsSinusRhythmWave(raw, {
+      sampleRateHz: 60,
+      fallbackBpm: 72,
+      windowSec: 9,
+      alreadyPreprocessed: true,
+    });
+    expect(disp.length).toBe(900);
+    const span = Math.max(...disp) - Math.min(...disp);
+    expect(span).toBeGreaterThan(120);
+    const hr = estimateHrForDisplay(disp, 100);
+    expect(hr).not.toBeNull();
+    if (hr != null) {
+      expect(Math.abs(hr - 72)).toBeLessThanOrEqual(12);
+    }
   });
 });
