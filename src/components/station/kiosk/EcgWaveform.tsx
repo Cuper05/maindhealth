@@ -3,38 +3,27 @@
 import { useEffect, useRef } from "react";
 
 type EcgWaveformProps = {
+  /** Trazo ya limpio. NaN = tramo sin contacto (se dibuja como hueco). */
   samples: number[];
   live?: boolean;
-  /** Columnas del barrido en vivo (fijas → scroll continuo). */
+  /** Muestras visibles en el barrido en vivo (fijas → scroll continuo). */
   liveWindow?: number;
   height?: number;
   className?: string;
   label?: string;
+  /** Texto a la derecha del encabezado cuando no es en vivo. */
+  caption?: string;
+  /**
+   * Con la tasa de muestreo, el fondo «paper» lleva cuadrícula de tiempo
+   * real: cuadro chico 0.04 s, cuadro grande 0.2 s (papel de ECG a 25 mm/s).
+   */
+  sampleRateHz?: number;
   /**
    * monitor = verde sobre negro (captura técnica).
-   * paper = rojo oscuro sobre blanco (vista paciente / señal filtrada).
+   * paper = rojo oscuro sobre papel de ECG (vista paciente).
    */
   variant?: "monitor" | "paper";
 };
-
-/** Suavizado ligero y estable (misma receta siempre). */
-function softenMonitorWave(pts: number[], window = 5): number[] {
-  if (pts.length < 3) return pts.slice();
-  const half = Math.floor(window / 2);
-  const out: number[] = [];
-  for (let i = 0; i < pts.length; i++) {
-    let s = 0;
-    let n = 0;
-    for (let j = i - half; j <= i + half; j++) {
-      if (j >= 0 && j < pts.length) {
-        s += pts[j]!;
-        n += 1;
-      }
-    }
-    out.push(s / n);
-  }
-  return out;
-}
 
 function rangeOf(vals: number[]): { min: number; max: number } | null {
   let min = Number.POSITIVE_INFINITY;
@@ -48,23 +37,40 @@ function rangeOf(vals: number[]): { min: number; max: number } | null {
   return { min, max };
 }
 
-/** Downsample uniforme para la onda completa (misma densidad visual que el vivo). */
-function downsampleEven(pts: number[], target: number): number[] {
-  if (pts.length <= target) return pts;
+/**
+ * Si hay más muestras que pixeles, cada columna conserva su mínimo y su
+ * máximo (en orden): el pico R no se pierde como al saltarse muestras.
+ */
+function decimateMinMax(pts: number[], buckets: number): number[] {
+  if (buckets < 1 || pts.length <= buckets * 2) return pts;
   const out: number[] = [];
-  const last = pts.length - 1;
-  for (let i = 0; i < target; i++) {
-    const idx = Math.round((i / (target - 1)) * last);
-    out.push(pts[idx]!);
+  for (let b = 0; b < buckets; b++) {
+    const from = Math.floor((b * pts.length) / buckets);
+    const to = Math.floor(((b + 1) * pts.length) / buckets);
+    let minI = -1;
+    let maxI = -1;
+    for (let i = from; i < to; i++) {
+      const v = pts[i]!;
+      if (!Number.isFinite(v)) continue;
+      if (minI < 0 || v < pts[minI]!) minI = i;
+      if (maxI < 0 || v > pts[maxI]!) maxI = i;
+    }
+    if (minI < 0) {
+      out.push(Number.NaN, Number.NaN);
+    } else if (minI <= maxI) {
+      out.push(pts[minI]!, pts[maxI]!);
+    } else {
+      out.push(pts[maxI]!, pts[minI]!);
+    }
   }
   return out;
 }
 
 /**
- * Monitor ECG continuo:
- * - Misma tubería de dibujo siempre (no cambia de “gráfica” a mitad).
+ * Monitor ECG continuo. Dibuja las muestras tal cual llegan (ya limpias):
+ * aquí no hay suavizado ni forma de onda agregada.
  * - Escala Y según las mediciones visibles (suave, sin saltos bruscos).
- * - Vivo: scroll derecha→izquierda. Fin: onda completa.
+ * - Vivo: scroll derecha→izquierda. Fin: la tira que se le pase.
  */
 export function EcgWaveform({
   samples,
@@ -73,6 +79,8 @@ export function EcgWaveform({
   height = 190,
   className = "",
   label = "Onda ECG",
+  caption = "Onda completa",
+  sampleRateHz,
   variant = "monitor",
 }: EcgWaveformProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -95,14 +103,47 @@ export function EcgWaveform({
 
     const cols = Math.max(120, liveWindow);
 
+    const drawPaperGrid = (
+      ctx: CanvasRenderingContext2D,
+      w: number,
+      h: number,
+      seconds: number,
+    ) => {
+      const pxPerSec = w / seconds;
+      const lines = (stepSec: number, color: string) => {
+        const stepPx = pxPerSec * stepSec;
+        if (stepPx < 4) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let x = 0; x <= w + 0.5; x += stepPx) {
+          const px = Math.round(x) + 0.5;
+          ctx.moveTo(px, 0);
+          ctx.lineTo(px, h);
+        }
+        // Cuadros: mismo paso en vertical (solo guía visual, sin escala en mV).
+        for (let y = h; y >= -0.5; y -= stepPx) {
+          const py = Math.round(y) + 0.5;
+          ctx.moveTo(0, py);
+          ctx.lineTo(w, py);
+        }
+        ctx.stroke();
+      };
+      lines(0.04, "#fdeaea");
+      lines(0.2, "#f7c5c5");
+      lines(1, "#ee9d9d");
+    };
+
     const drawBg = (
       ctx: CanvasRenderingContext2D,
       w: number,
       h: number,
+      seconds: number | null,
     ) => {
       if (paper) {
-        ctx.fillStyle = "#ffffff";
+        ctx.fillStyle = "#fffdfb";
         ctx.fillRect(0, 0, w, h);
+        if (seconds != null && seconds > 0) drawPaperGrid(ctx, w, h, seconds);
         return;
       }
 
@@ -224,8 +265,8 @@ export function EcgWaveform({
       };
 
       if (paper) {
-        // Trazo tipo ilustración “NORMAL SINUS RHYTHM”: rojo oscuro, QRS nítido.
-        paint(3.2, "#9b1c1c", "miter", "butt");
+        // Trazo fino tipo tira de ECG: el detalle real se ve, no se engorda.
+        paint(1.8, "#9b1c1c", "round", "round");
       } else {
         paint(4.5, "rgba(74, 222, 128, 0.28)", "round", "round");
         paint(2, "#4ade80", "round", "round");
@@ -256,7 +297,15 @@ export function EcgWaveform({
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      drawBg(ctx, w, h);
+      const shown = live ? cols : samples.length;
+      drawBg(
+        ctx,
+        w,
+        h,
+        sampleRateHz && sampleRateHz > 0 && shown > 0
+          ? shown / sampleRateHz
+          : null,
+      );
 
       if (!samples.length) {
         ctx.fillStyle = paper ? "#64748b" : "#86efac";
@@ -275,21 +324,18 @@ export function EcgWaveform({
       }
       seenLenRef.current = samples.length;
 
-      // Suavizado visual ligero. Paper (PQRST) usa ventana corta para no aplastar QRS.
-      const softWin = paper ? 3 : 5;
       let frame: number[];
       if (live) {
-        const soft = softenMonitorWave(samples.slice(-cols), softWin);
-        const pad = Math.max(0, cols - soft.length);
+        const recent = samples.slice(-cols);
+        const pad = Math.max(0, cols - recent.length);
         frame = [
           ...Array.from({ length: pad }, () => Number.NaN),
-          ...soft,
+          ...recent,
         ];
       } else {
-        const soft = softenMonitorWave(samples, softWin);
-        const dens = paper ? cols * 3 : cols * 2;
-        frame = downsampleEven(soft, Math.min(soft.length, dens));
+        frame = samples;
       }
+      frame = decimateMinMax(frame, Math.round(w * 1.5));
 
       autoscale(frame);
       const { min, max } = scaleRef.current;
@@ -300,7 +346,7 @@ export function EcgWaveform({
     const ro = new ResizeObserver(() => draw());
     ro.observe(wrap);
     return () => ro.disconnect();
-  }, [samples, height, live, liveWindow, paper]);
+  }, [samples, height, live, liveWindow, paper, sampleRateHz]);
 
   const wrapClass = paper
     ? `flex min-h-0 flex-col overflow-hidden rounded-2xl border-2 border-slate-200 bg-white shadow-sm ${className || "shrink-0"}`
@@ -329,7 +375,7 @@ export function EcgWaveform({
             Continuo · ←
           </span>
         ) : (
-          <span className={doneClass}>Onda completa</span>
+          <span className={doneClass}>{caption}</span>
         )}
       </div>
       <canvas ref={canvasRef} className="block w-full" aria-label={label} />

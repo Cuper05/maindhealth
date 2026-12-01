@@ -26,6 +26,12 @@ const w = Array.isArray(d.wave) ? d.wave.map(Number) : [];
 console.log("file:", file);
 console.log("kind:", d.kind, "savedAt:", d.savedAt);
 console.log("wavePoints:", d.wavePoints, "fs:", d.sampleRateHz);
+console.log(
+  "formato:", d.waveFormat ?? "(captura vieja, 8 bits)",
+  "fs medida:", d.measuredRateHz ?? "-",
+  "FC del aparato:", d.deviceHr ?? "-",
+  "checksum malos:", d.checksumErrors ?? "-",
+);
 console.log("stats:", d.stats || "(none)");
 console.log("packets:", d.packetCount ?? d.packets?.length ?? 0);
 

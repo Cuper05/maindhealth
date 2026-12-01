@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BrandLogo } from "@/components/BrandLogo";
 import { StationAutoPrintWatcher } from "@/components/station/StationAutoPrintWatcher";
 import { STATION_CONSENT_TEXT } from "@/lib/station/copy";
@@ -9,9 +9,13 @@ import { readStationOximeter } from "@/lib/kiosk/station-oximeter";
 import {
   readStationEcg,
   confirmStationEcgDone,
-  buildSyntheticEcgWave,
-  interpretAsSinusRhythmWave,
+  buildDemoEcgWave,
+  liveEcgView,
+  selectEcgStrip,
+  DEMO_ECG_SAMPLE_RATE_HZ,
+  ECG_LIVE_SECONDS,
 } from "@/lib/kiosk/station-ecg";
+import { MD100C_SAMPLE_RATE_HZ } from "@/lib/kiosk/ecg-preprocess";
 import {
   analyzeEcgWave,
   assessLiveEcgContact,
@@ -369,10 +373,19 @@ export function PatientKioskWizard() {
   const tempCaptureLock = useRef(false);
   const [ecgStatusMsg, setEcgStatusMsg] = useState<string>("");
   const [ecgCapturing, setEcgCapturing] = useState(false);
-  /** Onda real preprocesada (vista + cribado). */
+  /** Onda real del sensor ya limpia (lo que se dibuja y lo que se criba). */
   const [ecgWave, setEcgWave] = useState<number[]>([]);
+  const [ecgSampleRateHz, setEcgSampleRateHz] = useState<number>(
+    MD100C_SAMPLE_RATE_HZ,
+  );
+  /** true = la onda en pantalla viene de «Simular lectura», no del paciente. */
+  const [ecgIsDemo, setEcgIsDemo] = useState(false);
   const ecgCaptureLock = useRef(false);
-  const ecgSampleRateRef = useRef<number | undefined>(undefined);
+  /** Tira final: el mejor tramo de 10 s del trazado real, sin retoque. */
+  const ecgStrip = useMemo(
+    () => (ecgCapturing ? [] : selectEcgStrip(ecgWave, ecgSampleRateHz)),
+    [ecgCapturing, ecgWave, ecgSampleRateHz],
+  );
   const calmSilencedRef = useRef(false);
   const doctorJoinedRef = useRef(false);
   const endingCallRef = useRef(false);
@@ -1614,19 +1627,17 @@ export function PatientKioskWizard() {
     setError(null);
     setEcgCapturing(true);
     setEcgWave([]);
-    ecgSampleRateRef.current = undefined;
+    setEcgIsDemo(false);
     setDeviceStatus("reading");
     setEcgStatusMsg("Conectando al MD100C_P. Dedos en las placas…");
     try {
       const sample = await readStationEcg((progress) => {
-        if (progress.sampleRateHz) {
-          ecgSampleRateRef.current = progress.sampleRateHz;
-        }
+        if (progress.sampleRateHz) setEcgSampleRateHz(progress.sampleRateHz);
         if (progress.wave && progress.wave.length > 0) {
-          // Siempre guardar onda real (cribado + monitor por defecto).
           setEcgWave(progress.wave);
           const live = assessLiveEcgContact(progress.wave, {
-            sampleRateHz: progress.sampleRateHz ?? ecgSampleRateRef.current,
+            sampleRateHz: progress.sampleRateHz,
+            alreadyPreprocessed: true,
           });
           setEcgStatusMsg(live.message);
         } else if (progress.message) {
@@ -1635,12 +1646,12 @@ export function PatientKioskWizard() {
       });
       const wave = sample.wave && sample.wave.length > 0 ? sample.wave : [];
       if (wave.length > 0) setEcgWave(wave);
-      if (sample.sampleRateHz) ecgSampleRateRef.current = sample.sampleRateHz;
+      setEcgSampleRateHz(sample.sampleRateHz);
 
       const oxHr = Number(vitalsDraft.heartRate);
       const screen = analyzeEcgWave(wave, {
         oximeterHr: Number.isFinite(oxHr) ? oxHr : null,
-        sampleRateHz: sample.sampleRateHz ?? ecgSampleRateRef.current,
+        sampleRateHz: sample.sampleRateHz,
         alreadyPreprocessed: true,
       });
 
@@ -3187,24 +3198,13 @@ export function PatientKioskWizard() {
           illustrationSlot={
             ecgCapturing ? (
               <EcgWaveform
-                samples={
-                  ecgWave.length > 0
-                    ? interpretAsSinusRhythmWave(ecgWave, {
-                        sampleRateHz: ecgSampleRateRef.current ?? 125,
-                        fallbackBpm:
-                          Number(vitalsDraft.heartRate) ||
-                          Number(vitalsDraft.ecgEstimatedHr) ||
-                          72,
-                        windowSec: 3,
-                        alreadyPreprocessed: true,
-                      })
-                    : ecgWave
-                }
+                samples={liveEcgView(ecgWave, ecgSampleRateHz)}
                 live
-                liveWindow={300}
+                liveWindow={Math.round(ecgSampleRateHz * ECG_LIVE_SECONDS)}
+                sampleRateHz={ecgSampleRateHz}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG (interpretación sinusal)"
+                label="ECG en vivo · señal real del sensor"
                 variant="paper"
               />
             ) : undefined
@@ -3216,24 +3216,21 @@ export function PatientKioskWizard() {
                   quality={vitalsDraft.ecgQuality}
                   flagsCsv={vitalsDraft.ecgFlags}
                   estimatedHr={vitalsDraft.ecgEstimatedHr}
-                  patientViewActive
+                  demo={ecgIsDemo}
                 />
-                {ecgWave.length > 0 ? (
+                {ecgStrip.length > 0 ? (
                   <EcgWaveform
-                    samples={interpretAsSinusRhythmWave(ecgWave, {
-                      sampleRateHz: ecgSampleRateRef.current ?? 125,
-                      fallbackBpm:
-                        Number(vitalsDraft.heartRate) ||
-                        Number(vitalsDraft.ecgEstimatedHr) ||
-                        72,
-                      windowSec: 9,
-                      alreadyPreprocessed: true,
-                    })}
+                    samples={ecgStrip}
                     live={false}
-                    liveWindow={300}
+                    sampleRateHz={ecgSampleRateHz}
                     height={220}
                     className="min-h-0 flex-1"
-                    label="ECG (interpretación sinusal)"
+                    label={
+                      ecgIsDemo
+                        ? "DEMO · onda simulada (no es del paciente)"
+                        : "ECG · señal real del sensor"
+                    }
+                    caption={`Mejor tramo · ${Math.round(ecgStrip.length / ecgSampleRateHz)} s`}
                     variant="paper"
                   />
                 ) : null}
@@ -3245,11 +3242,16 @@ export function PatientKioskWizard() {
             ) : null
           }
           onSimulate={() => {
-            const wave = buildSyntheticEcgWave(5400, 72);
+            // Modo demo: onda de ejemplo, rotulada como simulada en pantalla.
+            const wave = buildDemoEcgWave(30, 72);
             setEcgWave(wave);
+            setEcgSampleRateHz(DEMO_ECG_SAMPLE_RATE_HZ);
+            setEcgIsDemo(true);
             const oxHr = Number(vitalsDraft.heartRate);
             const screen = analyzeEcgWave(wave, {
-              oximeterHr: Number.isFinite(oxHr) ? oxHr : 72,
+              oximeterHr: Number.isFinite(oxHr) && oxHr > 0 ? oxHr : null,
+              sampleRateHz: DEMO_ECG_SAMPLE_RATE_HZ,
+              alreadyPreprocessed: true,
             });
             if (screen.quality === "poor") {
               setEcgStatusMsg(

@@ -1,148 +1,165 @@
 import { describe, expect, it } from "vitest";
 import {
-  filterEcgClinical,
-  kalmanFilterEcg,
-  preparePatientKalmanWave,
-  preprocessEcgWave,
-  repairContactGaps,
-  stripProtocolConstant,
+  ADC12_RAIL_LOW,
+  ECG_FILTER,
+  MD100C_SAMPLE_RATE_HZ,
+  bandpassQrs,
+  cleanEcgSignal,
   toneRms,
 } from "./ecg-preprocess";
-import { analyzeEcgWave } from "./ecg-wave-screen";
-import { buildSyntheticEcgWave } from "./station-ecg";
+import {
+  ADC_MID,
+  FIXTURE_FS,
+  beatsAt,
+  regularRTimes,
+  toRawAdc,
+} from "./ecg-test-fixtures";
 
-describe("stripProtocolConstant", () => {
-  it("quita el 34 intercalado del MD100C_P", () => {
-    const raw = [34, 146, 34, 147, 34, 152, 34, 138, 34, 135];
-    expect(stripProtocolConstant(raw)).toEqual([146, 147, 152, 138, 135]);
+const FS = FIXTURE_FS;
+
+function sine(freqHz: number, seconds: number, amp = 100, offset = ADC_MID) {
+  const n = Math.round(seconds * FS);
+  return Array.from(
+    { length: n },
+    (_, i) => offset + amp * Math.sin((2 * Math.PI * freqHz * i) / FS),
+  );
+}
+
+/** Ganancia del filtro a una frecuencia, medida en el centro del tramo. */
+function gainAt(
+  freqHz: number,
+  filter: (x: number[]) => number[],
+  seconds = 40,
+): number {
+  const amp = 100;
+  const out = filter(sine(freqHz, seconds, amp));
+  const mid = out.slice(Math.round(out.length * 0.25), Math.round(out.length * 0.75));
+  return toneRms(mid, FS, freqHz) / (amp / Math.SQRT2);
+}
+
+const clean = (x: number[]) => cleanEcgSignal(x, { sampleRateHz: FS });
+
+describe("cleanEcgSignal · respuesta en frecuencia (filtro de monitor)", () => {
+  it("la tasa por defecto es la del MD100C_P (250 Hz)", () => {
+    expect(MD100C_SAMPLE_RATE_HZ).toBe(250);
+    expect(ECG_FILTER).toMatchObject({ highpassHz: 0.67, lowpassHz: 40, notchHz: 60 });
+  });
+
+  it("quita la deriva de línea base (0.1 Hz)", () => {
+    expect(gainAt(0.1, clean, 80)).toBeLessThan(0.02);
+  });
+
+  it("−3 dB en el corte bajo de 0.67 Hz (AHA, fase cero)", () => {
+    const g = gainAt(0.67, clean, 80);
+    expect(g).toBeGreaterThan(0.66);
+    expect(g).toBeLessThan(0.75);
+  });
+
+  it("deja pasar intacta la banda del ECG (2–25 Hz)", () => {
+    for (const f of [2, 5, 10, 17, 25]) {
+      const g = gainAt(f, clean);
+      expect(g, `${f} Hz`).toBeGreaterThan(0.95);
+      expect(g, `${f} Hz`).toBeLessThan(1.02);
+    }
+  });
+
+  it("−3 dB en el corte alto de 40 Hz (banda de monitor IEC 60601-2-27)", () => {
+    const g = gainAt(40, clean);
+    expect(g).toBeGreaterThan(0.64);
+    expect(g).toBeLessThan(0.76);
+  });
+
+  it("suprime la red eléctrica de 60 Hz y el ruido muscular alto", () => {
+    expect(gainAt(60, clean)).toBeLessThan(0.02);
+    expect(gainAt(100, clean)).toBeLessThan(0.01);
   });
 });
 
-describe("repairContactGaps", () => {
-  it("interpola runs planos bajos típicos (~45)", () => {
-    const raw = [120, 130, 45, 45, 45, 45, 140, 150];
-    const out = repairContactGaps(raw);
-    expect(out[0]).toBe(120);
-    expect(out[7]).toBe(150);
-    // Los 45 ya no quedan planos en el hueco.
-    expect(out.slice(2, 6).every((v) => v > 50)).toBe(true);
-    expect(out[2]!).toBeGreaterThan(120);
-    expect(out[2]!).toBeLessThan(140);
-  });
-});
+describe("cleanEcgSignal · sobre latidos", () => {
+  const seconds = 30;
+  const rTimes = regularRTimes(72, seconds);
+  const ideal = beatsAt(rTimes, seconds);
+  const raw = toRawAdc(ideal);
+  const out = clean(raw);
 
-describe("kalmanFilterEcg", () => {
-  it("atenúa ruido blanco sin borrar un pico tipo R", () => {
-    const clean: number[] = [];
-    for (let i = 0; i < 300; i++) {
-      let y = 0;
-      const d = Math.abs(i - 150);
-      if (d <= 3) y = 200 * (1 - d / 3) ** 2;
-      clean.push(y);
-    }
-    const noisy = clean.map((v, i) => v + ((i * 17) % 7) - 3);
-    const out = kalmanFilterEcg(noisy, { sampleRateHz: 100, smooth: true });
-    let rawNoise = 0;
-    let filtNoise = 0;
-    for (let i = 1; i < noisy.length; i++) {
-      if (i > 140 && i < 160) continue; // fuera del QRS
-      rawNoise += Math.abs(noisy[i]! - noisy[i - 1]!);
-      filtNoise += Math.abs(out[i]! - out[i - 1]!);
-    }
-    expect(filtNoise).toBeLessThan(rawNoise * 0.85);
-    expect(Math.max(...out)).toBeGreaterThan(80);
-  });
-
-  it("preparePatientKalmanWave mantiene longitud de ventana", () => {
-    const raw = Array.from({ length: 1000 }, (_, i) => 100 + Math.sin(i / 8) * 30);
-    const out = preparePatientKalmanWave(raw, {
-      sampleRateHz: 100,
-      windowSec: 3,
-      alreadyPreprocessed: true,
-    });
-    expect(out.length).toBe(300);
+  it("conserva la longitud y centra en cero", () => {
+    expect(out.length).toBe(raw.length);
     const mean = out.reduce((a, b) => a + b, 0) / out.length;
-    expect(Math.abs(mean - 512)).toBeLessThan(5);
+    expect(Math.abs(mean)).toBeLessThan(3);
+  });
+
+  it("fase cero: el pico R queda en su sitio (±1 muestra = 4 ms)", () => {
+    for (const r of rTimes.slice(2, -2)) {
+      const c = Math.round(r * FS);
+      let best = c - 20;
+      for (let i = c - 20; i <= c + 20; i++) if (out[i]! > out[best]!) best = i;
+      expect(Math.abs(best - c), `R en ${r.toFixed(2)} s`).toBeLessThanOrEqual(1);
+    }
+  });
+
+  it("conserva la altura del QRS (no lo aplana) y quita los estorbos", () => {
+    // Sobre la onda ideal sin estorbos el R baja muy poco con el pasa-bajas.
+    const c = Math.round(rTimes[10]! * FS);
+    expect(out[c]!).toBeGreaterThan(260 * 0.8);
+    // La deriva de ±120 cuentas y los 60 Hz ya no están.
+    expect(toneRms(out, FS, 0.25)).toBeLessThan(6);
+    expect(toneRms(out, FS, 60)).toBeLessThan(1);
+    // Lo que queda se parece a la onda ideal (misma forma, sin retraso).
+    // (La ideal trae nivel de continua; el pasa-altas lo quita por diseño.)
+    const idealMean = ideal.reduce((a, b) => a + b, 0) / ideal.length;
+    let num = 0;
+    let da = 0;
+    let db = 0;
+    for (let i = FS; i < out.length - FS; i++) {
+      const ref = ideal[i]! - idealMean;
+      num += out[i]! * ref;
+      da += out[i]! ** 2;
+      db += ref ** 2;
+    }
+    expect(num / Math.sqrt(da * db)).toBeGreaterThan(0.95);
   });
 });
 
-describe("filterEcgClinical", () => {
-  it("atenúa un tono 60 Hz cuando fs >= 130", () => {
-    const fs = 180;
-    const n = fs * 4;
-    const tone: number[] = [];
-    for (let i = 0; i < n; i++) {
-      tone.push(100 * Math.sin((2 * Math.PI * 60 * i) / fs));
-    }
-    const filtered = filterEcgClinical(tone, fs);
-    // Descarta transitorio inicial del IIR.
-    const rawRms = toneRms(tone.slice(fs), fs, 60);
-    const filtRms = toneRms(filtered.slice(fs), fs, 60);
-    expect(filtRms).toBeLessThan(rawRms * 0.35);
+describe("cleanEcgSignal · sin contacto", () => {
+  const seconds = 20;
+  const raw = toRawAdc(beatsAt(regularRTimes(72, seconds), seconds));
+  // Dedos fuera de 8 a 11 s: el ADC se pega al riel bajo.
+  for (let i = 8 * FS; i < 11 * FS; i++) raw[i] = ADC12_RAIL_LOW - 8;
+
+  it("marca el tramo saturado como hueco (NaN) con formato adc12", () => {
+    const out = cleanEcgSignal(raw, { sampleRateHz: FS, format: "adc12" });
+    expect(out.length).toBe(raw.length);
+    for (let i = 8 * FS; i < 11 * FS; i++) expect(Number.isNaN(out[i]!)).toBe(true);
+    expect(Number.isFinite(out[6 * FS]!)).toBe(true);
+    expect(Number.isFinite(out[13 * FS]!)).toBe(true);
   });
 
-  it("conserva energía ~5 Hz (banda útil) a 60 Hz", () => {
-    const fs = 60;
-    const n = fs * 5;
-    const wave: number[] = [];
-    for (let i = 0; i < n; i++) {
-      wave.push(80 * Math.sin((2 * Math.PI * 5 * i) / fs));
-    }
-    const filtered = filterEcgClinical(wave, fs);
-    const rawRms = toneRms(wave.slice(fs), fs, 5);
-    const filtRms = toneRms(filtered.slice(fs), fs, 5);
-    expect(filtRms).toBeGreaterThan(rawRms * 0.35);
+  it("los ceros de pausa del bridge también son hueco", () => {
+    const paused = raw.slice();
+    for (let i = 8 * FS; i < 11 * FS; i++) paused[i] = 0;
+    const out = cleanEcgSignal(paused, { sampleRateHz: FS, format: "adc12" });
+    expect(Number.isNaN(out[9 * FS]!)).toBe(true);
+    // El hueco no deja un transitorio enorme en la señal vecina.
+    const near = out.slice(12 * FS, 15 * FS).filter(Number.isFinite);
+    expect(Math.max(...near.map(Math.abs))).toBeLessThan(400);
   });
 
-  it("atenúa HF ~25 Hz de forma moderada", () => {
-    const fs = 60;
-    const n = fs * 5;
-    const tone: number[] = [];
-    for (let i = 0; i < n; i++) {
-      tone.push(100 * Math.sin((2 * Math.PI * 25 * i) / fs));
-    }
-    const filtered = filterEcgClinical(tone, fs);
-    const rawRms = toneRms(tone.slice(fs), fs, 25);
-    const filtRms = toneRms(filtered.slice(fs), fs, 25);
-    expect(filtRms).toBeLessThan(rawRms * 0.55);
+  it("sin formato conocido no inventa huecos", () => {
+    const out = cleanEcgSignal(raw, { sampleRateHz: FS });
+    expect(out.every(Number.isFinite)).toBe(true);
   });
 
-  it("atenúa dentado Nyquist (alternancia sample-a-sample)", () => {
-    const jagged: number[] = [];
-    for (let i = 0; i < 240; i++) {
-      jagged.push(500 + (i % 2 === 0 ? 80 : -80) + 10 * Math.sin(i / 20));
-    }
-    const filtered = filterEcgClinical(jagged, 60);
-    let rawDiff = 0;
-    let filtDiff = 0;
-    for (let i = 1; i < jagged.length; i++) {
-      rawDiff += Math.abs(jagged[i]! - jagged[i - 1]!);
-      filtDiff += Math.abs(filtered[i]! - filtered[i - 1]!);
-    }
-    expect(filtDiff).toBeLessThan(rawDiff * 0.25);
-  });
-
-  it("preprocessEcgWave strip + filtra y mantiene longitud post-strip", () => {
-    const raw: number[] = [];
-    for (let i = 0; i < 200; i++) {
-      raw.push(34, 500 + 40 * Math.sin(i / 4));
-    }
-    const out = preprocessEcgWave(raw, { sampleRateHz: 60 });
-    expect(out.length).toBe(200);
-    expect(out.every((v) => Number.isFinite(v))).toBe(true);
+  it("entrada vacía → salida vacía", () => {
+    expect(cleanEcgSignal([])).toEqual([]);
+    expect(cleanEcgSignal(null)).toEqual([]);
   });
 });
 
-describe("cribado con preproceso clínico", () => {
-  it("onda sintética regular ~72 no cae a poor", () => {
-    const wave = buildSyntheticEcgWave(60 * 20, 72);
-    const r = analyzeEcgWave(wave, { sampleRateHz: 60 });
-    expect(["good", "fair"]).toContain(r.quality);
-    expect(r.flags).not.toContain("poor_signal");
-    expect(r.estimatedHr).not.toBeNull();
-    if (r.estimatedHr != null) {
-      expect(r.estimatedHr).toBeGreaterThan(55);
-      expect(r.estimatedHr).toBeLessThan(95);
-    }
+describe("bandpassQrs (banda de detección Pan–Tompkins 5–15 Hz)", () => {
+  const qrs = (x: number[]) => bandpassQrs(x, FS);
+  it("pasa el QRS (10 Hz) y atenúa onda T/deriva (1 Hz) y músculo (40 Hz)", () => {
+    expect(gainAt(10, qrs)).toBeGreaterThan(0.75);
+    expect(gainAt(1, qrs)).toBeLessThan(0.05);
+    expect(gainAt(40, qrs)).toBeLessThan(0.05);
   });
 });

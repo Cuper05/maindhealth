@@ -37,12 +37,13 @@ function stats(wave) {
   let min = Infinity;
   let max = -Infinity;
   let sum = 0;
-  let floor = 0;
+  // Muestras pegadas a los rieles del ADC de 12 bits = dedos fuera de las placas.
+  let rail = 0;
   for (const v of wave) {
     if (v < min) min = v;
     if (v > max) max = v;
     sum += v;
-    if (v <= 50) floor += 1;
+    if (v <= 736 || v >= 3360) rail += 1;
   }
   return {
     n: wave.length,
@@ -50,7 +51,7 @@ function stats(wave) {
     max,
     avg: Math.round((sum / wave.length) * 10) / 10,
     span: max - min,
-    floorPct: Math.round((100 * floor) / wave.length0
+    railPct: Math.round((100 * rail) / wave.length),
   };
 }
 
