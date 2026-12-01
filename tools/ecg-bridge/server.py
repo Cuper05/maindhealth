@@ -47,8 +47,8 @@ HOST = "127.0.0.1"
 PORT = int(os.environ.get("ECG_BRIDGE_PORT", "3928"))
 TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip()
 READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "240000"))
-# Segundos de captura desde que arranca la medición (1.5 min).
-MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "90"))
+# Segundos de captura desde que arranca la medición (manual MD100C = 30 s).
+MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "30"))
 # Tasa del stream BLE (manual ADC 500 Hz; BLE medido ≈250 Hz en capturas).
 SAMPLE_RATE_HZ = float(os.environ.get("ECG_SAMPLE_RATE_HZ", "250"))
 # Las muestras son cuentas crudas del ADC de 12 bits.
@@ -62,14 +62,14 @@ GAP_FILL_MIN_SAMPLES = 1
 STREAM_PAUSE_SEC = 0.4
 # Valor con el que se marca el tiempo en pausa: por debajo del riel del ADC.
 PAUSE_SAMPLE = 0
-# Mínimo útil ≈ registro de 30 s del manual MD100C (no-riel + total).
-MIN_USEFUL_SEC = float(os.environ.get("ECG_MIN_USEFUL_SEC", "30"))
+# Mínimo útil dentro de la ventana de 30 s (algo de margen de arranque).
+MIN_USEFUL_SEC = float(os.environ.get("ECG_MIN_USEFUL_SEC", "20"))
 MIN_WAVE_POINTS = int(
     os.environ.get("ECG_MIN_WAVE_POINTS", str(int(MIN_USEFUL_SEC * SAMPLE_RATE_HZ)))
 )
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
-# 120 s @ 250 Hz: cabe la medición completa de 1.5 min.
-WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "30000"))
+# ~60 s @ 250 Hz: cabe la medición de 30 s con margen.
+WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "15000"))
 # En vivo solo viajan los últimos 20 s; la onda completa va en /read.
 WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "5000"))
 
@@ -420,13 +420,13 @@ async def measure_once() -> dict[str, Any]:
 
             set_progress(
                 "measure",
-                "Conectado. Dedos firmes sin apretar, brazos relajados ~1.5 min.",
+                "Conectado. Dedos firmes sin apretar, brazos relajados ~30 s.",
             )
             await _subscribe_all(client)
             await asyncio.sleep(0.8)
             await _write_activate(client)
 
-            # Reloj de duración de sesión (cierre a 1.5 min).
+            # Reloj de duración de sesión (cierre a 30 s).
             started = time.monotonic()
             last_tick = -1
             last_snap = -1
@@ -445,7 +445,7 @@ async def measure_once() -> dict[str, Any]:
                 if done:
                     with _lock:
                         _patient_done = False
-                    # No cerrar si aún no hay ~30 s de contacto útil (manual MD100C).
+                    # No cerrar si aún no hay mínimo de contacto útil.
                     if useful_sec >= MIN_USEFUL_SEC and n >= MIN_WAVE_POINTS:
                         break
                     set_progress(
@@ -454,7 +454,7 @@ async def measure_once() -> dict[str, Any]:
                         "con contacto). Mantenga dedos firmes sin apretar.",
                     )
 
-                # Auto-cierre a 1.5 min (la validación final exige ≥30 s útiles).
+                # Auto-cierre a 30 s.
                 if elapsed >= MIN_MEASURE_SEC and n >= MIN_WAVE_POINTS:
                     set_progress(
                         "measure",
@@ -510,8 +510,8 @@ async def measure_once() -> dict[str, Any]:
             if total < MIN_WAVE_POINTS or useful_sec < MIN_USEFUL_SEC:
                 raise RuntimeError(
                     "Trazado insuficiente del MD100C_P. "
-                    "Dedos firmes sin apretar, brazos relajados ≥30 s con contacto "
-                    "(ideal ~1.5 min) y toque Ya terminó. Si la piel está muy seca, humedezca."
+                    "Dedos firmes sin apretar, brazos relajados ~30 s con contacto "
+                    "y toque Ya terminó. Si la piel está muy seca, humedezca."
                 )
 
             capture_path = _save_capture(wave, total, measured_rate, packets)

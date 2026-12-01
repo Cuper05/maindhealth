@@ -13,7 +13,7 @@ Servicio local en `http://127.0.0.1:3928`.
 - Entrega la **onda cruda** (`wave`, cuentas ADC 12 bits a **~250 Hz BLE**, `waveFormat: "adc12"`): últimos 20 s en `GET /progress` y la medición completa en `POST /read`.
 - Aquí **no se filtra ni se genera nada**. La limpieza (0.67–40 Hz + notch 60 Hz, banda del manual MD100C) vive en `src/lib/kiosk/ecg-preprocess.ts`.
 - La FC oficial la toma el oxímetro CMS50D+. El byte de estado del aparato (`deviceHr`) es solo diagnóstico.
-- Mínimo de éxito: ≥30 s de muestras con contacto (no-riel), tipificado al registro de 30 s del manual.
+- Duración de captura: **30 s** (auto-cierre). Mínimo útil: ≥20 s con contacto (no-riel).
 - Si ya hay una lectura, `POST /read` (o `POST /cancel`) **cancela** la anterior y deja empezar otra: no responde 409 «en curso».
 
 ### Decodificación de onda (verificada contra capturas reales)
@@ -38,7 +38,7 @@ Requiere Python 3 y el paquete `bleak`. Bluetooth de la PC encendido.
 
 1. Encender el MD100C_P cerca de la estación
 2. Tocar **Leer electrocardiograma**
-3. Dedos firmes en las placas ~1.5 min, manos apoyadas y sin hablar (ver onda en pantalla)
+3. Dedos firmes en las placas ~30 s, manos apoyadas y sin hablar (ver onda en pantalla)
 4. Tocar **Ya terminó**
 
 ## Arranque

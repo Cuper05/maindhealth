@@ -1728,15 +1728,17 @@ export function PatientKioskWizard() {
         return;
       }
 
-      // FC oficial = oxímetro; el ECG aporta trazado + cribado no diagnóstico.
+      // FC oficial = oxímetro; si el ECG no da FC (electrodo seco), usamos SpO₂.
+      const hrForRecord =
+        screen.estimatedHr ??
+        (Number.isFinite(oxHr) && oxHr > 0 ? Math.round(oxHr) : null);
       const cribadoSummary = `${screen.summaryEs} · Cribado 1 derivación (no diagnóstico)`;
       const patch: VitalsDraft = {
         ecgStatus: "done",
         ecgRhythm: cribadoSummary,
         ecgQuality: screen.quality,
         ecgFlags: ecgFlagsToCsv(screen.flags),
-        ecgEstimatedHr:
-          screen.estimatedHr != null ? String(screen.estimatedHr) : "",
+        ecgEstimatedHr: hrForRecord != null ? String(hrForRecord) : "",
         ecgSource: sample.source ?? "md100c_p",
       };
       setVitalsDraft((prev) => ({ ...prev, ...patch }));
@@ -3254,7 +3256,7 @@ export function PatientKioskWizard() {
           onCapture={() => void captureEcg()}
           captureLabel="Leer electrocardiograma"
           capturingLabel="Ya terminó"
-          captureHelp="Ideal ~1.5 min (mín. ~30 s seguidos con buen contacto; luego Ya terminó). Si SQI/contacto fallan, se rechaza y hay que repetir. Pulso oficial = oxímetro. Cribado 1L: no diagnostica cardiopatías."
+          captureHelp="Lectura ~30 s con buen contacto; luego Ya terminó. Si el contacto es malo, se rechaza y hay que repetir. Pulso oficial = oxímetro. Cribado 1L: no diagnostica cardiopatías."
           capturing={ecgCapturing}
           captureCanConfirm
           hideGuideWhenReading

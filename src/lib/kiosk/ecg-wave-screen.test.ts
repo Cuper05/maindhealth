@@ -126,7 +126,8 @@ describe("calidad de señal (Orphanidou: plantilla de latido)", () => {
     for (const seed of [11, 23, 42]) {
       const sig = cleanMotion(20, seed);
       const sqi = beatTemplateSqi(sig, detectQrs(sig, FS), FS);
-      if (sqi != null) expect(sqi, `seed ${seed}`).toBeLessThan(TEMPLATE_SQI_ACCEPTABLE);
+      // Movimiento: por debajo del umbral estricto Orphanidou (0.66).
+      if (sqi != null) expect(sqi, `seed ${seed}`).toBeLessThan(0.66);
     }
   });
 
@@ -470,12 +471,29 @@ describe("longestFiniteRunSec + assessEcgCaptureAcceptability", () => {
       flags: [],
       estimatedHr: 88,
       leadOffFraction: 0.05,
-      signalQualityIndex: 0.4,
+      signalQualityIndex: 0.25,
       reliableSec: 2,
+      oximeterHr: null,
       summaryEs: "ruido",
     }, FS);
     expect(accept.ok).toBe(false);
-    expect(accept.reason).toMatch(/SQI|estables/i);
+    expect(accept.reason).toMatch(/SQI/i);
+  });
+
+  it("acepta electrodo seco con SQI usable + SpO₂ aunque no haya FC ECG", () => {
+    const sig = cleanRegular(72, 40);
+    const accept = assessEcgCaptureAcceptability(sig, {
+      quality: "fair",
+      flags: ["low_confidence"],
+      estimatedHr: null,
+      leadOffFraction: 0.02,
+      signalQualityIndex: 0.52,
+      reliableSec: 0,
+      oximeterHr: 72,
+      deviceHr: 110,
+      summaryEs: "sin FC confiable",
+    }, FS);
+    expect(accept.ok).toBe(true);
   });
 });
 
