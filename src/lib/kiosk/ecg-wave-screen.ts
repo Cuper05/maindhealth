@@ -779,6 +779,19 @@ export function assessLiveEcgContact(
       message: "Sin contacto — ponga los dedos firmes en las placas",
     };
   }
+  // Muchos huecos recientes = el ADC se pega al riel (apretar de más o
+  // contacto inestable). Ningún filtro lo convierte en onda: hay que
+  // corregir el contacto (revisiones de electrodo seco / motion artifact).
+  const recentGap =
+    recent.filter((v) => !Number.isFinite(v)).length / recent.length;
+  if (recentGap > 0.35) {
+    return {
+      quality: "poor",
+      peakCount: 0,
+      message:
+        "El sensor se satura — contacto firme sin apretar; manos apoyadas y relajadas",
+    };
+  }
   const r = analyzeEcgWave(pts, {
     ...options,
     alreadyPreprocessed: options.alreadyPreprocessed ?? true,
@@ -789,14 +802,14 @@ export function assessLiveEcgContact(
     const tip =
       r.peakCount < 2
         ? "Poco contacto o mucho movimiento — recoloque los dedos y no se mueva"
-        : "Pocos latidos aún — mantenga los dedos firmes";
+        : "Pocos latidos aún — mantenga los dedos firmes sin apretar";
     return { quality: "poor", peakCount: r.peakCount, message: `${tip}${hrTip}` };
   }
   if (r.quality === "fair") {
     return {
       quality: "fair",
       peakCount: r.peakCount,
-      message: `Hay ruido de movimiento — relaje las manos y no hable${hrTip}`,
+      message: `Hay ruido de contacto/movimiento — afloje un poco, no hable y no tense las manos${hrTip}`,
     };
   }
   return {

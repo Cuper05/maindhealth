@@ -297,6 +297,15 @@ describe("assessLiveEcgContact", () => {
     expect(live.message).toMatch(/Sin contacto/);
   });
 
+  it("saturación reciente (ADC a riel) → pide aflojar, no solo «sin contacto»", () => {
+    const sig = cleanRegular(72, 15);
+    // Último medio segundo: ~50 % huecos (saturación intermitente).
+    for (let i = sig.length - FS; i < sig.length; i += 2) sig[i] = Number.NaN;
+    const live = assessLiveEcgContact(sig, pre);
+    expect(live.quality).toBe("poor");
+    expect(live.message).toMatch(/satura|sin apretar/i);
+  });
+
   it("señal quieta → buena señal con FC", () => {
     const live = assessLiveEcgContact(cleanRegular(72, 20), pre);
     expect(live.quality).toBe("good");
