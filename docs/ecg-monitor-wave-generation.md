@@ -9,9 +9,9 @@ Documento de referencia para MaindHealth (kiosko MD100C_P / ChoiceMMed).
 
 **Límite:** 1 derivación en dedos secos **no diagnostica** (ACC/AHA 2023; VITAL-AF/SAFER: cribado 1L sugiere revisión, no sustituye ECG clínico).
 
-**Cribado** = señal monitor limpia. **Pantalla** = cirugía automática si SQI &lt; 0.50 + complejo mediano AHA (o paced). Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue inventada y rotulada. En vivo no se etiqueta «movimiento» solo por SQI &lt; 0.66 (electrodo seco).
+**Cribado** = señal monitor limpia. **Pantalla** = cirugía automática si SQI &lt; 0.66 + complejo mediano AHA (o paced). Cruce SpO₂ · FC ECG · FC aparato (si SQI ≥ 0.66). Demo sigue inventada y rotulada.
 
-**Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles.
+**Aceptación:** se rechaza `poor` / `poor_signal` / `low_confidence` / sin FC ECG / lead-off &gt; 25 % / &lt; 30 s útiles / tramo continuo &lt; 8 s (`assessEcgCaptureAcceptability`).
 
 ## 1. Qué entrega el aparato (protocolo BLE verificado)
 
@@ -61,21 +61,23 @@ Arma cada trama H+D, valida el checksum (mala o huérfana = se descarta), desemp
 
 1. **Sin contacto**: solo un riel sostenido (0.4 s o más: dedos fuera, o ceros de una pausa de transmisión) sale como hueco (`NaN`), más 40 ms de recuperación del amplificador. Un recorte breve —el ADC toca el riel también con los dedos puestos— se repara y no se anuncia como «sin contacto».
 2. **Modo monitor** (default / cribado): HP **0.67 Hz** + notch **60 Hz** + LP **40 Hz**, fase cero (IEC 60601-2-27 / AHA).
-3. **Modo cirugía** (`mode: "surgery"` o `narrowToSurgeryBand`): HP **1 Hz** + LP **20 Hz** (Mindray/EDAN Surgery / muscle filter). Solo pantalla cuando SQI &lt; 0.50.
+3. **Modo cirugía** (`mode: "surgery"` o `narrowToSurgeryBand`): HP **1 Hz** + LP **20 Hz** (Mindray/EDAN Surgery / muscle filter). Solo pantalla cuando SQI &lt; 0.66.
 
 Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que `scipy.signal.sosfiltfilt`). La frecuencia de diseño se corrige para que el −3 dB del conjunto quede en el corte nominal. La implementación se comparó contra SciPy sobre las capturas reales: diferencia RMS de 0.03–0.25 cuentas frente a señales de 74–219 cuentas RMS.
 
 ### 3.3 Latidos y calidad (`src/lib/kiosk/ecg-wave-screen.ts`)
 
 - `detectQrs`: Pan–Tompkins completo sobre la banda 5–15 Hz; el pico R se ubica después en la señal limpia (± 80 ms), con polaridad por mayoría (los dedos pueden ir al revés).
-- `scanEcgWindows` / `selectBestEcgWindow`: ventanas de 10 s cada 0.5 s; aceptable si ritmo factible, huecos ≤ 5 % y SQI ≥ **0.50** (electrodo seco; Orphanidou 0.66 se reserva para cruces de alta confianza).
+- `scanEcgWindows` / `selectBestEcgWindow`: ventanas de 10 s cada 0.5 s; una ventana es **aceptable** si cumple las reglas de factibilidad de Orphanidou, no tiene huecos y su correlación latido-plantilla es ≥ 0.66.
 - `analyzeEcgWave`: la FC y las banderas de ritmo salen **solo de los tramos aceptables**. Si no hay ninguno, no se da FC (`low_confidence`, «trazado con movimiento, sin FC confiable»): con puro artefacto el detector contaría sacudidas como latidos y saldría una «taquicardia» falsa.
 
 ### 3.4 Pantalla (paciente) vs cribado
 
 - **Cribado** (`analyzeEcgWave`): siempre sobre señal **monitor** 0.67–40 Hz. No usa cirugía ni plantillas.
-- **En vivo** (`selectLiveDisplayEcgStrip`): últimos 4 s; si SQI &lt; 0.50 → estrecha a **cirugía 1–20 Hz**. `assessLiveEcgContact` mira QRS recientes (no el «fair» global) para no gritar movimiento con contacto correcto.
-- **Final** (`selectDisplayEcgStrip`): misma regla de filtro + **complejo mediano AHA** (`buildMeasuredRhythmWave` ensemble) o paced al RR/SpO₂ si no hay plantilla estable.
+- **INOP en vivo** (`assessLiveEcgContact` → `inop`): si calidad ≠ good, lead-off reciente alto o tramo continuo corto, el kiosko **no dibuja** la onda y muestra «No se puede analizar el ECG» (estilo Philips Cannot Analyze / Mindray noise). Solo con señal buena se pinta el trazo.
+- **En vivo** (`selectLiveDisplayEcgStrip`): con SQI ≥ 0.66 y ventana aceptable → **ensemble / paced** (misma generación limpia que la tira final). Si no, cirugía 1–20 Hz sobre señal real (normalmente oculto por INOP).
+- **Final** (`selectDisplayEcgStrip`): misma regla de filtro + **complejo mediano AHA** (`buildMeasuredRhythmWave` ensemble) o paced al RR/SpO₂ si no hay plantilla estable. Si `assessEcgCaptureAcceptability` falla → rechazo INOP (no se guarda como done).
+- **Checklist de contacto** (manual ChoiceMMed): pasos de voz + tips en el kiosko (no apretar, humedecer si seco, quieto con manos apoyadas).
 - `selectClinicalEcgStrip` / `selectLiveClinicalEcgStrip` siguen disponibles para revisión de la señal medida sin reconstruir.
 - Cruce de fuentes en `analyzeEcgWave` (+ chips): SpO₂, FC ECG, FC aparato si SQI alto.
 
@@ -96,6 +98,6 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 
 ## 5. Límite físico (lo que el software no arregla)
 
-Con las manos quietas, el trazo limpio muestra QRS reales y regulares, y la FC estimada coincide con la del propio aparato (72 vs 70 lpm, 69 vs 69 lpm en las capturas del 2026-12-01). Cuando hay movimiento o temblor, el artefacto ocupa la misma banda que el ECG (0.67–10 Hz) y ningún filtro legítimo lo separa. La mejora ahí es de contacto: dedos firmes, manos apoyadas, sin hablar. Por eso el kiosko avisa en vivo, muestra el mejor tramo y no inventa una FC cuando ningún tramo es confiable.
+Con las manos quietas, el trazo limpio muestra QRS reales y regulares, y la FC estimada coincide con la del propio aparato (72 vs 70 lpm, 69 vs 69 lpm en las capturas del 2026-12-01). Cuando hay movimiento o temblor, el artefacto ocupa la misma banda que el ECG (0.67–10 Hz) y ningún filtro legítimo lo separa. La mejora ahí es de contacto: dedos firmes, manos apoyadas, sin hablar. Por eso el kiosko declara **INOP** en vivo (oculta la onda), rechaza la medición si no hay tramos confiables y no inventa una FC.
 
 El lead de dedos equivale aproximadamente a una derivación I. No es un ECG de 12 derivaciones ni un diagnóstico; la FC oficial sigue siendo la del oxímetro.

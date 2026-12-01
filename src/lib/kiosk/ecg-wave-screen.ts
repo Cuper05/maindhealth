@@ -54,22 +54,24 @@ const DEFAULT_SAMPLE_RATE_HZ = MD100C_SAMPLE_RATE_HZ;
 const MIN_SECONDS_FOR_SCREEN = 3;
 
 /**
- * Umbral de correlación latido-plantilla para tramos «aceptables» en
- * electrodo seco de dedos (MD100C_P). Orphanidou 2015 usaba 0.66 en wearables
- * con mejor contacto; en capturas reales del kiosko el techo suele ser
- * ~0.45–0.58 aunque el paciente esté quieto, así que 0.66 marcaba TODO como
- * movimiento. 0.50 separa latidos parecidos del artefacto puro.
+ * Umbral publicado de correlación media latido-plantilla para un ECG
+ * utilizable (Orphanidou et al., IEEE JBHI 2015).
  */
-export const TEMPLATE_SQI_ACCEPTABLE = 0.5;
-/** Orphanidou 0.66: solo para cruces «alta confianza» (FA / FC aparato). */
-export const TEMPLATE_SQI_HIGH = 0.66;
-/**
- * Fracción máxima de huecos (NaN) en una ventana SQI. Un 0 estricto descartaba
- * tramos buenos: el ADC se pega al riel unos ms al apretar y eso no es lead-off.
- */
-const WINDOW_MAX_GAP_FRAC = 0.05;
+export const TEMPLATE_SQI_ACCEPTABLE = 0.66;
 /** Segundos recientes que mira el aviso de contacto en vivo. */
 const LIVE_ASSESS_SEC = 12;
+/**
+ * Fracción máxima de lead-off (NaN) aceptable en la medición completa.
+ * Por encima → rechazo INOP (capturas con ~40 % riel no sirven).
+ */
+export const ECG_MAX_LEAD_OFF_FRAC = 0.25;
+/** Segundos mínimos de muestras finitas en toda la captura. */
+export const ECG_MIN_USEFUL_SEC = 30;
+/**
+ * Segundos mínimos de un tramo continuo con contacto. Un riel intermitente
+ * puede sumar 30 s útiles a pedazos sin dejar un RR estable.
+ */
+export const ECG_MIN_CONTINUOUS_USEFUL_SEC = 8;
 
 /**
  * Protocolos de cribado sobre la onda (adulto en reposo, lead de dedos).
@@ -101,7 +103,7 @@ export const ECG_SCREEN_THRESHOLDS = {
   /** Pocos RR → FC menos fiable. */
   minRrForConfidentHr: 4,
   /** SQI mínimo para cruzar FC del aparato o sospechar FA. */
-  minSqiForDeviceCross: TEMPLATE_SQI_HIGH,
+  minSqiForDeviceCross: 0.66,
 } as const;
 
 export type AnalyzeEcgWaveOptions = {
@@ -371,52 +373,25 @@ export function beatTemplateSqi(
 }
 
 /**
- * Factibilidad de ritmo (Orphanidou 2015, adaptada a electrodo seco):
- * FC 40–180 por mediana de RR, sin huecos > 3 s, RR máx/mín < 2.8 tras
- * quitar outliers (±40 %). El 2.2 original fallaba con dobles detecciones
- * típicas del MD100C aunque el paciente estuviera quieto.
+ * Reglas de factibilidad de Orphanidou et al. (2015) para un tramo:
+ * FC 40–180 lpm, ningún hueco RR > 3 s y RR máx/mín < 2.2.
  */
 function rhythmIsFeasible(
   peaks: number[],
   sampleRateHz: number,
-  _durationSec: number,
+  durationSec: number,
 ): boolean {
-  if (peaks.length < 3) return false;
-  const raw = rrFromPeaks(peaks, sampleRateHz);
-  if (raw.some((rr) => rr > 3)) return false;
-  const rr = rrForHeartRate(raw);
-  if (rr.length < 2) return false;
-  const med = median(rr);
-  if (!(med > 0.28 && med < 1.6)) return false;
-  const bpm = 60 / med;
+  if (peaks.length < 3 || durationSec <= 0) return false;
+  const bpm = (peaks.length / durationSec) * 60;
   if (bpm < 40 || bpm > 180) return false;
-  const minRr = Math.min(...rr);
-  const maxRr = Math.max(...rr);
-  return maxRr / minRr < 2.8;
-}
-
-/**
- * Los picos R reales destacan sobre el RMS del tramo; el «movimiento» filtrado
- * tiene picos ~RMS (ratio &lt; 1). Capturas MD100C quietas ~1.3–1.5; demo ~5.
- */
-function peaksStandOutFromNoise(
-  clean: number[],
-  peaks: number[],
-  minRatio = 1.25,
-): boolean {
-  if (peaks.length < 3) return false;
-  const amps = peaks
-    .map((p) => (Number.isFinite(clean[p]) ? Math.abs(clean[p]!) : NaN))
-    .filter((a) => Number.isFinite(a) && a > 0);
-  if (amps.length < 3) return false;
-  const finite = clean.filter((v) => Number.isFinite(v));
-  if (finite.length < 8) return false;
-  const m = mean(finite);
-  let acc = 0;
-  for (const v of finite) acc += (v - m) ** 2;
-  const rms = Math.sqrt(acc / finite.length);
-  if (!(rms > 1)) return false;
-  return median(amps) / rms >= minRatio;
+  let minRr = Infinity;
+  let maxRr = 0;
+  for (let i = 1; i < peaks.length; i++) {
+    const rr = (peaks[i]! - peaks[i - 1]!) / sampleRateHz;
+    if (rr < minRr) minRr = rr;
+    if (rr > maxRr) maxRr = rr;
+  }
+  return maxRr <= 3 && maxRr / minRr < 2.2;
 }
 
 export type EcgWindow = {
@@ -464,14 +439,7 @@ function scanEcgWindows(
       inWin.map((p) => p - start),
       fs,
     );
-    const seg = clean.slice(start, end);
-    const feasible =
-      gapFrac <= WINDOW_MAX_GAP_FRAC &&
-      rhythmIsFeasible(inWin, fs, win / fs) &&
-      peaksStandOutFromNoise(
-        seg,
-        inWin.map((p) => p - start),
-      );
+    const feasible = gapFrac === 0 && rhythmIsFeasible(inWin, fs, win / fs);
     out.push({
       start,
       end,
@@ -576,9 +544,8 @@ function assessQuality(
   if (rrClean.length < 2) return "poor";
 
   if (rrClean.length < 3) return "fair";
-  // Buena = varios segundos confiables (antes pedía 20 s y casi nunca se
-  // alcanzaba en lead de dedos aunque el paciente estuviera quieto).
-  return reliableSec >= Math.min(8, durationSec / 3) && reliableSec > 0
+  // Buena = al menos 20 s confiables (o la mitad, si el trazado es corto).
+  return reliableSec >= Math.min(20, durationSec / 2) && reliableSec > 0
     ? "good"
     : "fair";
 }
@@ -703,7 +670,8 @@ export function analyzeEcgWave(
     reliableSec,
   );
 
-  // FC solo con tramos aceptables (si no, el ruido inventa taquicardias).
+  // FC solo de tramos confiables. Con puro movimiento el detector cuenta
+  // artefactos: mejor no dar número que dar una «taquicardia» del ruido.
   let estimatedHr: number | null = null;
   if (trusted && rrHr.length >= 2) {
     const medRr = median(rrHr);
@@ -860,120 +828,217 @@ export function parseEcgFlagsCsv(raw?: string | null): EcgScreenFlag[] {
     .filter((s): s is EcgScreenFlag => allowed.has(s));
 }
 
+/** Segundos del tramo continuo más largo con muestras finitas (contacto). */
+export function longestFiniteRunSec(
+  samples: number[] | undefined | null,
+  sampleRateHz = DEFAULT_SAMPLE_RATE_HZ,
+): number {
+  const fs = sampleRateHz > 0 ? sampleRateHz : DEFAULT_SAMPLE_RATE_HZ;
+  const pts = samples ?? [];
+  let best = 0;
+  let run = 0;
+  for (const v of pts) {
+    if (Number.isFinite(v)) {
+      run += 1;
+      if (run > best) best = run;
+    } else {
+      run = 0;
+    }
+  }
+  return best / fs;
+}
+
+export type EcgAcceptability = {
+  ok: boolean;
+  usefulSec: number;
+  continuousUsefulSec: number;
+  leadOffFraction: number;
+  reason: string | null;
+};
+
 /**
- * Feedback de contacto en vivo. No usa analyzeEcgWave «fair» como sinónimo de
- * movimiento: en electrodo seco eso era casi siempre false positive.
- * Criterio: hay QRS a ritmo plausible y la mayoría de muestras son válidas.
+ * Criterios duros de aceptación post-captura (además del cribado SQI/FC).
+ * Evita guardar trazos con riel alto o contacto a pedazos.
  */
+export function assessEcgCaptureAcceptability(
+  samples: number[] | undefined | null,
+  screen: Pick<
+    EcgWaveScreenResult,
+    "quality" | "flags" | "estimatedHr" | "leadOffFraction" | "summaryEs"
+  >,
+  sampleRateHz = DEFAULT_SAMPLE_RATE_HZ,
+): EcgAcceptability {
+  const pts = samples ?? [];
+  const usefulSec =
+    pts.filter((v) => Number.isFinite(v)).length / Math.max(1, sampleRateHz);
+  const continuousUsefulSec = longestFiniteRunSec(pts, sampleRateHz);
+  const leadOffFraction = screen.leadOffFraction;
+
+  if (screen.quality === "poor" || screen.flags.includes("poor_signal")) {
+    return {
+      ok: false,
+      usefulSec,
+      continuousUsefulSec,
+      leadOffFraction,
+      reason: screen.summaryEs || "señal insuficiente",
+    };
+  }
+  if (screen.flags.includes("low_confidence") || screen.estimatedHr == null) {
+    return {
+      ok: false,
+      usefulSec,
+      continuousUsefulSec,
+      leadOffFraction,
+      reason: screen.summaryEs || "sin FC confiable",
+    };
+  }
+  if (leadOffFraction > ECG_MAX_LEAD_OFF_FRAC) {
+    return {
+      ok: false,
+      usefulSec,
+      continuousUsefulSec,
+      leadOffFraction,
+      reason: `contacto interrumpido (${Math.round(leadOffFraction * 100)} % sin señal)`,
+    };
+  }
+  if (usefulSec < ECG_MIN_USEFUL_SEC) {
+    return {
+      ok: false,
+      usefulSec,
+      continuousUsefulSec,
+      leadOffFraction,
+      reason: `solo ~${usefulSec.toFixed(0)} s con contacto (mín. ${ECG_MIN_USEFUL_SEC} s)`,
+    };
+  }
+  if (continuousUsefulSec < ECG_MIN_CONTINUOUS_USEFUL_SEC) {
+    return {
+      ok: false,
+      usefulSec,
+      continuousUsefulSec,
+      leadOffFraction,
+      reason: `tramo continuo corto (~${continuousUsefulSec.toFixed(1)} s; mín. ${ECG_MIN_CONTINUOUS_USEFUL_SEC} s seguidos)`,
+    };
+  }
+  return {
+    ok: true,
+    usefulSec,
+    continuousUsefulSec,
+    leadOffFraction,
+    reason: null,
+  };
+}
+
+export type LiveEcgContact = {
+  quality: EcgWaveQuality;
+  message: string;
+  peakCount: number;
+  /** true = no dibujar onda (Philips Cannot Analyze / Mindray noise). */
+  inop: boolean;
+  /** Fracción de huecos en la ventana reciente de evaluación. */
+  leadOffFraction: number;
+  continuousUsefulSec: number;
+};
+
+/** Feedback de contacto durante la captura (mensaje para el kiosko). */
 export function assessLiveEcgContact(
   samples: number[] | undefined | null,
   options: AnalyzeEcgWaveOptions = {},
-): { quality: EcgWaveQuality; message: string; peakCount: number } {
+): LiveEcgContact {
   const fs = options.sampleRateHz ?? DEFAULT_SAMPLE_RATE_HZ;
   // Solo lo reciente: el aviso debe reaccionar a lo que el paciente hace
   // ahora, no a un movimiento de hace 20 s.
   const pts = (samples ?? []).slice(-Math.round(fs * LIVE_ASSESS_SEC));
+  const continuousUsefulSec = longestFiniteRunSec(pts, fs);
+  const gapCount = pts.reduce(
+    (acc, v) => acc + (Number.isFinite(v) ? 0 : 1),
+    0,
+  );
+  const leadOffFraction = pts.length ? gapCount / pts.length : 1;
+
   if (pts.length < fs * 0.5) {
     return {
       quality: "poor",
       peakCount: 0,
+      inop: true,
+      leadOffFraction,
+      continuousUsefulSec,
       message: "Esperando señal… mantenga los dedos en las placas",
     };
   }
   // Último medio segundo saturado = dedos fuera ahora mismo.
-  const tail = pts.slice(-Math.round(fs * 0.5));
-  if (tail.every((v) => !Number.isFinite(v))) {
+  const recent = pts.slice(-Math.round(fs * 0.5));
+  if (recent.every((v) => !Number.isFinite(v))) {
     return {
       quality: "poor",
       peakCount: 0,
-      message: "Sin contacto — ponga los dedos en las placas (sin apretar)",
+      inop: true,
+      leadOffFraction,
+      continuousUsefulSec,
+      message:
+        "No se puede analizar el ECG — sin contacto. Ponga los dedos firmes en las placas, sin apretar",
     };
   }
-  // Huecos recientes: apretar de más pega el ADC al riel (manual: DO NOT press firmly).
+  // Muchos huecos recientes = el ADC se pega al riel (apretar de más o
+  // contacto inestable). Ningún filtro lo convierte en onda.
   const recentGap =
-    tail.filter((v) => !Number.isFinite(v)).length / tail.length;
-  if (recentGap > 0.55) {
+    recent.filter((v) => !Number.isFinite(v)).length / recent.length;
+  if (recentGap > 0.35) {
     return {
       quality: "poor",
       peakCount: 0,
+      inop: true,
+      leadOffFraction,
+      continuousUsefulSec,
       message:
-        "Demasiada presión — afloje un poco; contacto suave y manos apoyadas",
+        "No se puede analizar el ECG — el sensor se satura. Contacto firme sin apretar; manos apoyadas y relajadas",
     };
   }
-
-  const cleaned = options.alreadyPreprocessed
-    ? pts
-    : cleanEcgSignal(pts, {
-        sampleRateHz: fs,
-        format: options.format,
-      });
-  const peaks = detectQrs(cleaned, fs);
-  const finiteFrac =
-    cleaned.filter((v) => Number.isFinite(v)).length /
-    Math.max(1, cleaned.length);
-  const durSec = cleaned.length / fs;
-  const bpm = durSec > 0 ? (peaks.length / durSec) * 60 : 0;
-  const sqi = beatTemplateSqi(cleaned, peaks, fs);
-  const rr = rrForHeartRate(rrFromPeaks(peaks, fs));
-  const medRr = rr.length >= 2 ? median(rr) : NaN;
-  const estHr =
-    Number.isFinite(medRr) && medRr > 0.28 && medRr < 2
-      ? Math.round(60 / medRr)
-      : null;
-  const hrTip = estHr != null ? ` · FC est. ~${estHr} lpm` : "";
-
-  const rrCv =
-    rr.length >= 3 && Number.isFinite(medRr) && medRr > 0
-      ? Math.sqrt(
-          rr.reduce((a, x) => a + (x - medRr) ** 2, 0) / rr.length,
-        ) / medRr
-      : Number.POSITIVE_INFINITY;
-
-  const standOut = peaksStandOutFromNoise(cleaned, peaks, 1.2);
-
-  // Buena en vivo: contacto + SQI seco + RR estable + picos tipo QRS (no noise).
+  // Ventana reciente casi toda en riel / a pedazos → INOP aunque haya 1–2 s útiles.
   if (
-    finiteFrac >= 0.65 &&
-    peaks.length >= 3 &&
-    bpm >= 40 &&
-    bpm <= 150 &&
-    standOut &&
-    sqi != null &&
-    sqi >= 0.38 &&
-    rr.length >= 3 &&
-    rrCv < 0.32
+    leadOffFraction > ECG_MAX_LEAD_OFF_FRAC ||
+    continuousUsefulSec < Math.min(ECG_MIN_CONTINUOUS_USEFUL_SEC, LIVE_ASSESS_SEC / 2)
   ) {
-    return {
-      quality: "good",
-      peakCount: peaks.length,
-      message: `Buena señal — siga así hasta terminar${hrTip}`,
-    };
-  }
-  if (
-    finiteFrac >= 0.65 &&
-    peaks.length >= 3 &&
-    bpm >= 40 &&
-    bpm <= 160 &&
-    (standOut || (sqi != null && sqi >= 0.35))
-  ) {
-    return {
-      quality: "fair",
-      peakCount: peaks.length,
-      message: `Señal inestable — menos presión, no hable, manos quietas${hrTip}`,
-    };
-  }
-
-  if (finiteFrac < 0.55 || peaks.length < 2) {
     return {
       quality: "poor",
-      peakCount: peaks.length,
+      peakCount: 0,
+      inop: true,
+      leadOffFraction,
+      continuousUsefulSec,
       message:
-        "Poco contacto — dedos en las placas sin apretar; manos apoyadas",
+        "No se puede analizar el ECG — contacto interrumpido. Mantenga los dedos quietos varios segundos seguidos",
     };
   }
+
+  const r = analyzeEcgWave(pts, {
+    ...options,
+    alreadyPreprocessed: options.alreadyPreprocessed ?? true,
+  });
+  const hrTip =
+    r.estimatedHr != null ? ` · FC est. ~${r.estimatedHr} lpm` : "";
+
+  if (r.quality !== "good") {
+    const detail =
+      r.quality === "poor"
+        ? r.peakCount < 2
+          ? "demasiado movimiento o mal contacto"
+          : "pocos latidos claros aún"
+        : "hay ruido de contacto/movimiento";
+    return {
+      quality: r.quality,
+      peakCount: r.peakCount,
+      inop: true,
+      leadOffFraction,
+      continuousUsefulSec,
+      message: `No se puede analizar el ECG — ${detail}. Quédese quieto, manos apoyadas, sin apretar`,
+    };
+  }
+
   return {
-    quality: "fair",
-    peakCount: peaks.length,
-    message: `Aún estabilizando — mantenga el contacto suave y quieto${hrTip}`,
+    quality: "good",
+    peakCount: r.peakCount,
+    inop: false,
+    leadOffFraction,
+    continuousUsefulSec,
+    message: `Buena señal — siga así hasta terminar${hrTip}`,
   };
 }
