@@ -82,7 +82,7 @@ export function EcgScreenChips({
         {ECG_SCREEN_DISCLAIMER}
         {demo
           ? " MODO DEMO: esta onda es simulada, no viene del paciente."
-          : " La gráfica muestra el trazado limpio del sensor (o el promedio de latidos reales si la calidad es alta). El cribado usa esa misma señal; no es un ECG diagnóstico de 12 derivaciones."}
+          : " La gráfica se genera con los latidos/RR de su medición (promedio de latidos reales o plantilla P–QRS–T al ritmo medido). El cribado usa la señal limpia del sensor; no es un ECG diagnóstico de 12 derivaciones."}
       </p>
     </div>
   );

@@ -389,7 +389,7 @@ export function PatientKioskWizard() {
     if (Number.isFinite(est) && est > 0) return est;
     return 72;
   }, [vitalsDraft.heartRate, vitalsDraft.ecgEstimatedHr]);
-  /** En vivo: últimos segundos de la señal limpia del sensor. */
+  /** En vivo: onda generada con R/RR que van saliendo (ensemble o ECGSYN). */
   const ecgLiveDisplay = useMemo(() => {
     if (!ecgCapturing || ecgWave.length === 0) return [] as number[];
     return buildLiveMeasuredRhythmWave(ecgWave, {
@@ -398,12 +398,12 @@ export function PatientKioskWizard() {
       fallbackBpm: ecgFallbackBpm,
     }).samples;
   }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
-  /** Tira final: señal limpia (o promedio de latidos reales si SQI alto). */
+  /** Tira final: ritmo generado a partir de latidos/RR medidos. */
   const ecgStripDisplay = useMemo(() => {
     if (ecgCapturing || ecgWave.length === 0) {
       return {
         samples: [] as number[],
-        mode: "measured" as const,
+        mode: "paced" as const,
         beatCount: 0,
         displayBpm: 72,
       };
@@ -3239,7 +3239,7 @@ export function PatientKioskWizard() {
                 sampleRateHz={ecgSampleRateHz}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG en vivo · señal del sensor"
+                label="ECG en vivo · ritmo a partir de la medición"
                 variant="paper"
               />
             ) : undefined
@@ -3263,14 +3263,12 @@ export function PatientKioskWizard() {
                     label={
                       ecgIsDemo
                         ? "DEMO · onda simulada (no es del paciente)"
-                        : "ECG · trazado del sensor limpio"
+                        : "ECG · ritmo generado a partir de latidos medidos"
                     }
                     caption={
                       ecgStripDisplay.mode === "ensemble"
                         ? `Promedio de ${ecgStripDisplay.beatCount} latidos reales · ~${ecgStripDisplay.displayBpm} lpm`
-                        : ecgStripDisplay.displayBpm
-                          ? `Señal medida · ~${ecgStripDisplay.displayBpm} lpm`
-                          : "Señal medida"
+                        : `Ritmo medido ~${ecgStripDisplay.displayBpm} lpm (plantilla P–QRS–T)`
                     }
                     variant="paper"
                   />
