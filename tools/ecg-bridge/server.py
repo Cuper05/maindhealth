@@ -32,15 +32,15 @@ from bleak import BleakClient
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("ECG_BRIDGE_PORT", "3928"))
 TARGET_ADDRESS = os.environ.get("ECG_MD100C_ADDRESS", "FB:1E:E4:A4:03:00").strip()
-READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "150000"))
-# Segundos de captura desde que arranca la medición (no espera estabilidad).
-MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "30"))
+READ_TIMEOUT_MS = int(os.environ.get("ECG_READ_TIMEOUT_MS", "240000"))
+# Segundos de captura desde que arranca la medición (1.5 min).
+MIN_MEASURE_SEC = float(os.environ.get("ECG_MIN_MEASURE_SEC", "90"))
 # Alineado al mínimo de cribado (~90 pts post-strip) para no cerrar con buffers inútiles.
 MIN_WAVE_POINTS = int(os.environ.get("ECG_MIN_WAVE_POINTS", "90"))
 HEX_LOG_LIMIT = int(os.environ.get("ECG_HEX_LOG_LIMIT", "80"))
-# ~30 s @ ~60 Hz (más margen tras strip del ~34).
-WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "2400"))
-WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "1800"))
+# ~90 s @ ~60 Hz (más margen tras strip del ~34).
+WAVE_BUFFER_MAX = int(os.environ.get("ECG_WAVE_BUFFER_MAX", "6000"))
+WAVE_PROGRESS_POINTS = int(os.environ.get("ECG_WAVE_PROGRESS_POINTS", "5400"))
 
 # Comandos de activación (mismos que ecg.py / script de estación).
 ACTIVATE_COMMANDS = [
@@ -237,7 +237,7 @@ async def measure_once() -> dict[str, Any]:
 
             set_progress(
                 "measure",
-                "Conectado. Capturando… ponga los dedos y manténgalos ~30 s.",
+                "Conectado. Capturando… ponga los dedos y manténgalos ~1.5 min.",
             )
             await _subscribe_all(client)
             await asyncio.sleep(0.8)
@@ -298,7 +298,7 @@ async def measure_once() -> dict[str, Any]:
             if total < MIN_WAVE_POINTS:
                 raise RuntimeError(
                     "Trazado insuficiente del MD100C_P. "
-                    "Mantenga los dedos firmes en las placas ~30 s y toque Ya terminó."
+                    "Mantenga los dedos firmes en las placas ~1.5 min y toque Ya terminó."
                 )
 
             rhythm = "Trazado ECG registrado (MD100C_P)"
@@ -411,7 +411,7 @@ class Handler(BaseHTTPRequestHandler):
                 rr = spb / sample_rate
                 t_r = min(0.3, rr * 0.34)
                 t_p, t_q, t_s, t_t = t_r - 0.18, t_r - 0.022, t_r + 0.028, t_r + 0.24
-                for i in range(1800):
+                for i in range(5400):
                     t = (i % spb) / sample_rate
                     y = 512.0
                     y += _lobe(t, t_p, 0.05, 28.0)

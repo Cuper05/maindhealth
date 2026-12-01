@@ -377,7 +377,7 @@ export function analyzeEcgWave(
       estimatedHr: null,
       peakCount: peaks.length,
       flags: ["poor_signal"],
-      summaryEs: `Señal insuficiente — ${why}. Repita con dedos firmes ~30 s`,
+      summaryEs: `Señal insuficiente — ${why}. Repita con dedos firmes ~1.5 min`,
       disclaimerEs,
     };
   }
