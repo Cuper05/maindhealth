@@ -48,13 +48,20 @@ const MIN_SAMPLES_FOR_SCREEN = 90;
 export const ECG_SCREEN_THRESHOLDS = {
   bradycardiaBpm: 60,
   tachycardiaBpm: 100,
-  /** Coeficiente de variación RR para marcar irregular. */
-  rrCvIrregular: 0.2,
-  rmssdNormIrregular: 0.18,
-  /** Umbrales más altos → sospecha tipo FA (solo cribado). */
-  rrCvPossibleAf: 0.26,
-  rmssdNormPossibleAf: 0.22,
-  minPeaksForAfSuspect: 8,
+  /** Coeficiente de variación RR para marcar irregular (sobre RR limpios). */
+  rrCvIrregular: 0.22,
+  rmssdNormIrregular: 0.2,
+  /**
+   * Sospecha tipo FA: umbrales altos + RR limpios.
+   * Antes se usaba rrAll (con outliers de picos falsos del lead de dedos) →
+   * falsos positivos con FC mediana normal (~70) y “ritmo irregular / FA”.
+   */
+  rrCvPossibleAf: 0.28,
+  rmssdNormPossibleAf: 0.24,
+  minPeaksForAfSuspect: 10,
+  minRrForAfSuspect: 6,
+  /** Si >25% de RR son outliers vs mediana, el detector está ruidoso: no marcar FA. */
+  maxOutlierFracForAf: 0.25,
   /** Desacuerdo FC trazado vs oxímetro (flag auxiliar). */
   hrMismatchBpm: 12,
   /** Pocos RR → FC menos fiable. */
@@ -273,6 +280,39 @@ function rrForHeartRate(rr: number[]): number[] {
   return rr.filter((x) => Math.abs(x - med) <= med * 0.4);
 }
 
+/** Heurística de irregularidad / FA sobre una serie de RR (segundos). */
+export function assessRrIrregularity(
+  rrClean: number[],
+  opts?: { peakCount?: number; outlierFrac?: number; lowConfidence?: boolean },
+): { irregular: boolean; possibleAf: boolean; cv: number; rmssdNorm: number } {
+  const T = ECG_SCREEN_THRESHOLDS;
+  if (rrClean.length < 3) {
+    return { irregular: false, possibleAf: false, cv: 0, rmssdNorm: 0 };
+  }
+  const rrMean = mean(rrClean);
+  const rrStd = std(rrClean);
+  const cv = rrMean > 0 ? rrStd / rrMean : 0;
+  const diffs: number[] = [];
+  for (let i = 1; i < rrClean.length; i++) {
+    diffs.push((rrClean[i]! - rrClean[i - 1]!) ** 2);
+  }
+  const rmssd = diffs.length ? Math.sqrt(mean(diffs)) : 0;
+  const rmssdNorm = rrMean > 0 ? rmssd / rrMean : 0;
+  const irregular =
+    cv > T.rrCvIrregular || rmssdNorm > T.rmssdNormIrregular;
+  const peakCount = opts?.peakCount ?? rrClean.length + 1;
+  const outlierFrac = opts?.outlierFrac ?? 0;
+  const possibleAf =
+    irregular &&
+    !opts?.lowConfidence &&
+    outlierFrac <= T.maxOutlierFracForAf &&
+    cv > T.rrCvPossibleAf &&
+    rmssdNorm > T.rmssdNormPossibleAf &&
+    peakCount >= T.minPeaksForAfSuspect &&
+    rrClean.length >= T.minRrForAfSuspect;
+  return { irregular, possibleAf, cv, rmssdNorm };
+}
+
 function assessQuality(
   samples: number[],
   peaks: number[],
@@ -392,33 +432,21 @@ export function analyzeEcgWave(
     flags.push("low_confidence");
   }
 
-  // Irregularidad sobre TODOS los RR (no los “limpios” de FC).
-  if (rrAll.length >= 3 && estimatedHr != null) {
+  // Ritmo / FA sobre RR limpios (misma base que la FC). rrAll crudo mete
+  // outliers por picos falsos del dedo y dispara FA con FC “normal”.
+  if (rrHr.length >= 3 && estimatedHr != null) {
     if (estimatedHr < T.bradycardiaBpm) flags.push("bradycardia");
     if (estimatedHr > T.tachycardiaBpm) flags.push("tachycardia");
 
-    const rrMean = mean(rrAll);
-    const rrStd = std(rrAll);
-    const cv = rrMean > 0 ? rrStd / rrMean : 0;
-    const diffs: number[] = [];
-    for (let i = 1; i < rrAll.length; i++) {
-      diffs.push((rrAll[i]! - rrAll[i - 1]!) ** 2);
-    }
-    const rmssd = diffs.length ? Math.sqrt(mean(diffs)) : 0;
-    const rmssdNorm = rrMean > 0 ? rmssd / rrMean : 0;
-
-    const irregular =
-      cv > T.rrCvIrregular || rmssdNorm > T.rmssdNormIrregular;
-    if (irregular) {
-      flags.push("irregular");
-      if (
-        cv > T.rrCvPossibleAf &&
-        rmssdNorm > T.rmssdNormPossibleAf &&
-        peaks.length >= T.minPeaksForAfSuspect
-      ) {
-        flags.push("possible_af");
-      }
-    }
+    const outlierFrac =
+      rrAll.length > 0 ? 1 - rrHr.length / rrAll.length : 0;
+    const rhythm = assessRrIrregularity(rrHr, {
+      peakCount: peaks.length,
+      outlierFrac,
+      lowConfidence: flags.includes("low_confidence"),
+    });
+    if (rhythm.irregular) flags.push("irregular");
+    if (rhythm.possibleAf) flags.push("possible_af");
   }
 
   const ox = options.oximeterHr;

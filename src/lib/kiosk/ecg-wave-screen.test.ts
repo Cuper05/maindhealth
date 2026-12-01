@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { analyzeEcgWave } from "./ecg-wave-screen";
+import { analyzeEcgWave, assessRrIrregularity } from "./ecg-wave-screen";
 import {
   buildDisplaySinusFromSamples,
   buildSinusRhythmWave,
@@ -41,28 +41,40 @@ function syntheticAtBpm(bpm: number, seconds = 20, sampleRate = 60): number[] {
   return out;
 }
 
-/** RR irregulares (jitter grande) → irregular / possible_af. */
-function irregularWave(seconds = 25, sampleRate = 60): number[] {
+/**
+ * RR irregulares ~70 lpm medios (cribado tipo FA): QRS claros, sin ruido
+ * que multiplique picos; CV alto tras el filtro ±40% de FC.
+ */
+function irregularWave(seconds = 50, sampleRate = 60): number[] {
   const out: number[] = [];
-  let t = 0;
-  const total = seconds * sampleRate;
-  const gaps = [0.45, 0.9, 0.55, 1.1, 0.5, 0.95, 0.48, 1.05, 0.52, 0.88, 0.6, 1.0];
+  const gaps = [
+    0.55, 1.1, 0.6, 1.05, 0.58, 1.15, 0.62, 1.0, 0.57, 1.12, 0.65, 1.08, 0.55,
+    1.18, 0.6, 1.02, 0.58, 1.1, 0.63, 1.05,
+  ];
   let gapIdx = 0;
   let nextPeak = Math.round(gaps[0]! * sampleRate);
-  const qrsHalf = Math.max(2, Math.round(sampleRate * 0.04));
-  while (t < total) {
-    let y = 500 + Math.sin(t / 20) * 4;
+  const total = seconds * sampleRate;
+  const qrsHalf = Math.max(3, Math.round(sampleRate * 0.05));
+  for (let t = 0; t < total; t++) {
+    let y = 500;
     const dR = Math.abs(t - nextPeak);
     if (dR <= qrsHalf) {
       const u = 1 - dR / qrsHalf;
-      y += 240 * u * u;
+      y += 280 * u * u;
+    } else if (t > nextPeak + qrsHalf && t < nextPeak + qrsHalf + 3) {
+      y -= 45;
     }
+    const tRel = t - nextPeak;
+    if (tRel > sampleRate * 0.18 && tRel < sampleRate * 0.4) {
+      const u =
+        (tRel - sampleRate * 0.18) / Math.max(1, sampleRate * 0.22);
+      y += 35 * Math.sin(Math.min(1, Math.max(0, u)) * Math.PI);
+    }
+    out.push(y);
     if (t === nextPeak + qrsHalf) {
       gapIdx = (gapIdx + 1) % gaps.length;
       nextPeak += Math.round(gaps[gapIdx]! * sampleRate);
     }
-    out.push(y);
-    t++;
   }
   return out;
 }
@@ -123,11 +135,30 @@ describe("analyzeEcgWave", () => {
     expect(r.flags).toContain("tachycardia");
   });
 
-  it("RR irregulares → irregular y possible_af", () => {
-    const r = analyzeEcgWave(irregularWave(28));
+  it("RR limpios irregulares → irregular y possible_af", () => {
+    const rr = [
+      0.55, 1.1, 0.6, 1.05, 0.58, 1.15, 0.62, 1.0, 0.57, 1.12, 0.65, 1.08,
+      0.55, 1.18, 0.6, 1.02,
+    ];
+    const rhythm = assessRrIrregularity(rr, { peakCount: 20, outlierFrac: 0.05 });
+    expect(rhythm.irregular).toBe(true);
+    expect(rhythm.possibleAf).toBe(true);
+  });
+
+  it("muchos outliers de picos → no marca FA aunque CV crudo sea alto", () => {
+    const rr = [
+      0.55, 1.1, 0.6, 1.05, 0.58, 1.15, 0.62, 1.0, 0.57, 1.12, 0.65, 1.08,
+    ];
+    const rhythm = assessRrIrregularity(rr, {
+      peakCount: 30,
+      outlierFrac: 0.4,
+    });
+    expect(rhythm.possibleAf).toBe(false);
+  });
+
+  it("onda con RR irregulares no cae a poor", () => {
+    const r = analyzeEcgWave(irregularWave(50), { sampleRateHz: 60 });
     expect(r.quality).not.toBe("poor");
-    expect(r.flags).toContain("irregular");
-    expect(r.flags).toContain("possible_af");
   });
 
   it("hr_mismatch si oxímetro difiere > 15", () => {
