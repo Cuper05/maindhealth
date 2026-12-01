@@ -11,6 +11,7 @@ import {
   confirmStationEcgDone,
   buildSyntheticEcgWave,
   buildPatientSinusStrip,
+  buildPatientSinusLive,
 } from "@/lib/kiosk/station-ecg";
 import {
   analyzeEcgWave,
@@ -3189,20 +3190,15 @@ export function PatientKioskWizard() {
               <EcgWaveform
                 samples={
                   ecgWave.length > 0
-                    ? buildPatientSinusStrip({
+                    ? buildPatientSinusLive({
                         bpm:
                           Number(vitalsDraft.heartRate) ||
                           Number(vitalsDraft.ecgEstimatedHr) ||
                           72,
-                        // Crece con la captura para que el barrido vivo avance.
-                        seconds: Math.max(
-                          4,
-                          Math.min(
-                            30,
-                            ecgWave.length /
-                              Math.max(40, ecgSampleRateRef.current ?? 125),
-                          ),
-                        ),
+                        elapsedSec:
+                          ecgWave.length /
+                          Math.max(40, ecgSampleRateRef.current ?? 125),
+                        windowSec: 3,
                       })
                     : ecgWave
                 }

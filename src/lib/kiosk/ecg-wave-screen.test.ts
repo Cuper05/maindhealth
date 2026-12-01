@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { analyzeEcgWave, assessRrIrregularity } from "./ecg-wave-screen";
 import {
   buildDisplaySinusFromSamples,
+  buildPatientSinusLive,
   buildSinusRhythmWave,
   buildSyntheticEcgWave,
   estimateHrForDisplay,
@@ -135,23 +136,23 @@ describe("analyzeEcgWave", () => {
     expect(r.flags).toContain("tachycardia");
   });
 
-  it("RR limpios irregulares → irregular y possible_af", () => {
+  it("RR limpios muy irregulares → irregular (FA desactivada en lead de dedos)", () => {
     const rr = [
       0.55, 1.1, 0.6, 1.05, 0.58, 1.15, 0.62, 1.0, 0.57, 1.12, 0.65, 1.08,
       0.55, 1.18, 0.6, 1.02,
     ];
     const rhythm = assessRrIrregularity(rr, { peakCount: 20, outlierFrac: 0.05 });
     expect(rhythm.irregular).toBe(true);
-    expect(rhythm.possibleAf).toBe(true);
+    expect(rhythm.possibleAf).toBe(false);
   });
 
-  it("muchos outliers de picos → no marca FA aunque CV crudo sea alto", () => {
+  it("FA sigue off aunque CV sea alto", () => {
     const rr = [
       0.55, 1.1, 0.6, 1.05, 0.58, 1.15, 0.62, 1.0, 0.57, 1.12, 0.65, 1.08,
     ];
     const rhythm = assessRrIrregularity(rr, {
       peakCount: 30,
-      outlierFrac: 0.4,
+      outlierFrac: 0.05,
     });
     expect(rhythm.possibleAf).toBe(false);
   });
@@ -227,5 +228,13 @@ describe("ritmo sinusal de display", () => {
     expect(hr).not.toBeNull();
     expect(hr!).toBeGreaterThanOrEqual(84);
     expect(hr!).toBeLessThanOrEqual(96);
+  });
+
+  it("buildPatientSinusLive avanza con elapsed (no se congela)", () => {
+    const a = buildPatientSinusLive({ bpm: 72, elapsedSec: 5, windowSec: 3 });
+    const b = buildPatientSinusLive({ bpm: 72, elapsedSec: 8, windowSec: 3 });
+    expect(a.length).toBe(b.length);
+    // Misma longitud, distinto contenido → el barrido se mueve.
+    expect(a.some((v, i) => v !== b[i])).toBe(true);
   });
 });

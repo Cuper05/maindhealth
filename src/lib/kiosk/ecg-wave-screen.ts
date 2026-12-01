@@ -48,20 +48,20 @@ const MIN_SAMPLES_FOR_SCREEN = 90;
 export const ECG_SCREEN_THRESHOLDS = {
   bradycardiaBpm: 60,
   tachycardiaBpm: 100,
-  /** Coeficiente de variación RR para marcar irregular (sobre RR limpios). */
-  rrCvIrregular: 0.22,
-  rmssdNormIrregular: 0.2,
+  /** Irregular: umbral alto — el lead de dedos inventa jitter. */
+  rrCvIrregular: 0.35,
+  rmssdNormIrregular: 0.32,
   /**
-   * Sospecha tipo FA: umbrales altos + RR limpios.
-   * Antes se usaba rrAll (con outliers de picos falsos del lead de dedos) →
-   * falsos positivos con FC mediana normal (~70) y “ritmo irregular / FA”.
+   * FA en lead de dedos es poco fiable → desactivada por defecto.
+   * (Seguía saliendo por ruido aunque la FC mediana fuera normal.)
    */
-  rrCvPossibleAf: 0.28,
-  rmssdNormPossibleAf: 0.24,
-  minPeaksForAfSuspect: 10,
-  minRrForAfSuspect: 6,
-  /** Si >25% de RR son outliers vs mediana, el detector está ruidoso: no marcar FA. */
-  maxOutlierFracForAf: 0.25,
+  enablePossibleAf: false,
+  rrCvPossibleAf: 0.4,
+  rmssdNormPossibleAf: 0.36,
+  minPeaksForAfSuspect: 16,
+  minRrForAfSuspect: 12,
+  /** Si >20% de RR son outliers vs mediana, el detector está ruidoso. */
+  maxOutlierFracForAf: 0.2,
   /** Desacuerdo FC trazado vs oxímetro (flag auxiliar). */
   hrMismatchBpm: 12,
   /** Pocos RR → FC menos fiable. */
@@ -303,6 +303,7 @@ export function assessRrIrregularity(
   const peakCount = opts?.peakCount ?? rrClean.length + 1;
   const outlierFrac = opts?.outlierFrac ?? 0;
   const possibleAf =
+    !!T.enablePossibleAf &&
     irregular &&
     !opts?.lowConfidence &&
     outlierFrac <= T.maxOutlierFracForAf &&
@@ -445,8 +446,19 @@ export function analyzeEcgWave(
       outlierFrac,
       lowConfidence: flags.includes("low_confidence"),
     });
-    if (rhythm.irregular) flags.push("irregular");
-    if (rhythm.possibleAf) flags.push("possible_af");
+    // Si oxímetro y trazado coinciden en FC normal, el “irregular” suele ser
+    // artefacto del lead de dedos — no asustar al paciente.
+    const oxNow = options.oximeterHr;
+    const oxAgrees =
+      oxNow != null &&
+      Number.isFinite(oxNow) &&
+      oxNow >= T.bradycardiaBpm &&
+      oxNow <= T.tachycardiaBpm &&
+      estimatedHr >= T.bradycardiaBpm &&
+      estimatedHr <= T.tachycardiaBpm &&
+      Math.abs(estimatedHr - oxNow) <= T.hrMismatchBpm;
+    if (rhythm.irregular && !oxAgrees) flags.push("irregular");
+    if (rhythm.possibleAf && !oxAgrees) flags.push("possible_af");
   }
 
   const ox = options.oximeterHr;
