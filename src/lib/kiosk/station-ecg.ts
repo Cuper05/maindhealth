@@ -152,49 +152,54 @@ export function prepareWaveForDisplay(
   return pts.length > maxPoints ? pts.slice(-maxPoints) : pts;
 }
 
-/** Semi-seno positivo en [center ± halfWidth]. */
-function sineLobe(
+/**
+ * Morfología PQRST tipo ECGSYN / McSharry (PhysioNet).
+ * Ver docs/ecg-monitor-wave-generation.md — solo visualización educativa.
+ * ti (°) / ai / bi por defecto de ecgsyn.m: P Q R S T.
+ */
+const ECGSYN_EVENTS = [
+  { deg: -70, a: 1.2, b: 0.25 }, // P
+  { deg: -15, a: -5, b: 0.1 }, // Q
+  { deg: 0, a: 30, b: 0.1 }, // R
+  { deg: 15, a: -7.5, b: 0.1 }, // S
+  { deg: 100, a: 0.75, b: 0.4 }, // T
+] as const;
+
+/** Escala ai≈30 → ~240 unidades de display. */
+const ECGSYN_AMP_SCALE = 8;
+
+function gaussianLobe(
   tSec: number,
   center: number,
-  halfWidth: number,
+  sigma: number,
   amp: number,
 ): number {
-  const d = Math.abs(tSec - center);
-  if (d >= halfWidth || halfWidth <= 0) return 0;
-  return amp * Math.sin((1 - d / halfWidth) * (Math.PI / 2)) ** 2;
+  if (!(sigma > 0) || !Number.isFinite(amp)) return 0;
+  const d = tSec - center;
+  return amp * Math.exp(-(d * d) / (2 * sigma * sigma));
 }
 
-/** Anclas P–QRS–T tipo papel “NORMAL SINUS RHYTHM” (solo visual). */
-function sinusBeatAnchors(tR: number) {
-  return {
-    tP: tR - 0.18,
-    tQ: tR - 0.022,
-    tS: tR + 0.028,
-    tT: tR + 0.24,
-  };
-}
-
-/** Contribución de un latido (morfología educativa P–QRS–T). */
-function sinusBeatDelta(t: number, tR: number, ampScale: number): number {
-  const { tP, tQ, tS, tT } = sinusBeatAnchors(tR);
+/** Un latido ECGSYN centrado en tR; rrSec escala timing y anchos. */
+export function ecgsynBeatDelta(
+  t: number,
+  tR: number,
+  rrSec: number,
+  ampScale: number,
+): number {
+  const rr = Math.min(1.6, Math.max(0.4, rrSec));
+  // Anchos ~ECGSYN bi escalados al RR (ref. 60–72 lpm).
+  const widthScale = Math.sqrt(rr / 0.85);
   let dy = 0;
-  // P: joroba suave y baja
-  dy += sineLobe(t, tP, 0.05, 28 * ampScale);
-  // Q: muesca mínima
-  dy -= sineLobe(t, tQ, 0.012, 22 * ampScale);
-  // R: pico alto y estrecho
-  dy += sineLobe(t, tR, 0.018, 240 * ampScale);
-  // S: caída aguda bajo la línea
-  dy -= sineLobe(t, tS, 0.022, 95 * ampScale);
-  // T: joroba media, más ancha que P
-  dy += sineLobe(t, tT, 0.1, 58 * ampScale);
+  for (const ev of ECGSYN_EVENTS) {
+    const tI = tR + (ev.deg / 360) * rr;
+    const sigma = Math.max(0.006, ev.b * 0.22 * widthScale);
+    dy += gaussianLobe(t, tI, sigma, ev.a * ECGSYN_AMP_SCALE * ampScale);
+  }
   return dy;
 }
 
 /**
- * Ritmo sinusal normal (P–QRS–T) como en papel ECG educativo.
- * Intervalos orientativos: PR 0.12–0.20 s, QRS ~0.08 s, QT ~0.36–0.40 s.
- * Solo para visualización / demo — no clínico.
+ * Ritmo sinusal P–QRS–T (ECGSYN/gaussiano). Solo visualización / demo.
  */
 export function buildSinusRhythmWave(
   points = 480,
@@ -206,22 +211,20 @@ export function buildSinusRhythmWave(
     20,
     Math.round((60 / hr) * sampleRate),
   );
-  const rr = samplesPerBeat / sampleRate; // segundos por latido
-
-  // R cerca de 1/3 del RR; baseline plana (sin deriva).
-  const tR = Math.min(0.3, rr * 0.34);
+  const rr = samplesPerBeat / sampleRate;
+  const tR = Math.min(0.32, rr * 0.34);
 
   const out: number[] = [];
   for (let i = 0; i < points; i++) {
     const t = (i % samplesPerBeat) / sampleRate;
-    out.push(Math.round(512 + sinusBeatDelta(t, tR, 1)));
+    out.push(Math.round(512 + ecgsynBeatDelta(t, tR, rr, 1)));
   }
   return out;
 }
 
 export type DisplayPeak = { index: number; amp: number };
 
-/** Picos R reales del trazado (índice + amplitud centrada). */
+/** Picos R reales del trazado (índice + amplitud centrada; polaridad auto). */
 export function findRealRPeaks(
   samples: number[],
   sampleRate = 60,
@@ -232,13 +235,23 @@ export function findRealRPeaks(
   }
 
   const baseline = pts.reduce((a, b) => a + b, 0) / pts.length;
-  const centered = pts.map((v) => v - baseline);
+  let centered = pts.map((v) => v - baseline);
+  let posMax = 0;
+  let negMax = 0;
+  for (const v of centered) {
+    if (v > posMax) posMax = v;
+    if (-v > negMax) negMax = -v;
+  }
+  if (negMax > posMax * 1.15) {
+    centered = centered.map((v) => -v);
+  }
+
   const positives = centered.filter((v) => v > 0);
   if (positives.length < 8) return { peaks: [], baseline };
 
   const sorted = [...positives].sort((a, b) => a - b);
-  const thr = sorted[Math.floor(sorted.length * 0.85)]! * 0.55;
-  const minDist = Math.max(8, Math.round(sampleRate * 0.32));
+  const thr = sorted[Math.floor(sorted.length * 0.8)]! * 0.45;
+  const minDist = Math.max(8, Math.round(sampleRate * 0.3));
 
   const candidates: DisplayPeak[] = [];
   for (let i = 2; i < centered.length - 2; i++) {
@@ -281,68 +294,85 @@ export function estimateHrForDisplay(
   return Math.round(60 / med);
 }
 
-/** Un latido P–QRS–T centrado en tR (segundos), escalado por ampScale. */
-function paintBeatAt(
+/** Pinta un latido ECGSYN en `out` alrededor de tR. */
+function paintEcgsynBeatAt(
   out: number[],
   sampleRate: number,
   tR: number,
+  rrSec: number,
   ampScale: number,
 ) {
   const n = out.length;
-  const i0 = Math.max(0, Math.floor((tR - 0.3) * sampleRate));
-  const i1 = Math.min(n - 1, Math.ceil((tR + 0.4) * sampleRate));
+  const i0 = Math.max(0, Math.floor((tR - 0.35 * rrSec) * sampleRate));
+  const i1 = Math.min(n - 1, Math.ceil((tR + 0.55 * rrSec) * sampleRate));
   for (let i = i0; i <= i1; i++) {
     const t = i / sampleRate;
-    out[i] = (out[i] ?? 0) + sinusBeatDelta(t, tR, ampScale);
+    out[i] = (out[i] ?? 0) + ecgsynBeatDelta(t, tR, rrSec, ampScale);
   }
 }
 
 /**
- * Simulación visual de ritmo sinusal usando los datos reales del ECG:
- * - Línea base = media del trazado real
- * - Cada R detectado en la onda real coloca un latido P–QRS–T
- * - La altura del R sigue la amplitud real de ese pico
- * - Los intervalos RR son los reales (si el ritmo es irregular, se ve)
- * Fallback: sinusal regular a FC estimada / 72 si hay pocos picos.
+ * Vista paciente educativa (docs/ecg-monitor-wave-generation.md):
+ * morfología ECGSYN anclada a R reales (RR e irregularidad reales).
+ * El cribado clínico sigue usando la onda real filtrada.
  */
 export function buildDisplaySinusFromSamples(
   raw: number[],
   opts?: { sampleRateHz?: number; fallbackBpm?: number },
 ): number[] {
   const sampleRate = opts?.sampleRateHz ?? 60;
-  // Demo-only: strip sin filtro muscle (el kiosko ya no usa esta vista).
-  const pts = stripProtocolConstant(raw.filter((n) => Number.isFinite(n)));
-  if (pts.length === 0) return [];
+  const finite = raw.filter((n) => Number.isFinite(n));
+  if (finite.length === 0) return [];
 
+  // Acepta crudo (con ~34) o ya filtrado (AC).
+  const pts = stripProtocolConstant(finite);
   const { peaks, baseline } = findRealRPeaks(pts, sampleRate);
-  const refAmp = 240; // amplitud R del template
+  const displayBase = Number.isFinite(baseline) ? baseline : 512;
+  // Si la señal está AC-acoplada (media ~0), anclar a 512 para papel.
+  const base =
+    Math.abs(displayBase) < 80 ? 512 : displayBase;
 
   if (peaks.length >= 2) {
-    const out = Array.from({ length: pts.length }, () => baseline);
+    const out = Array.from({ length: pts.length }, () => base);
     const medianAmp = (() => {
-      const amps = peaks.map((p) => p.amp).sort((a, b) => a - b);
-      return amps[Math.floor(amps.length / 2)]! || refAmp;
+      const amps = peaks.map((p) => Math.abs(p.amp)).sort((a, b) => a - b);
+      return amps[Math.floor(amps.length / 2)]! || 240;
     })();
+    const rrs: number[] = [];
+    for (let i = 1; i < peaks.length; i++) {
+      rrs.push((peaks[i]!.index - peaks[i - 1]!.index) / sampleRate);
+    }
+    const medRr = rrs.length
+      ? [...rrs].sort((a, b) => a - b)[Math.floor(rrs.length / 2)]!
+      : 0.83;
 
-    for (const peak of peaks) {
+    for (let i = 0; i < peaks.length; i++) {
+      const peak = peaks[i]!;
+      const rr =
+        i === 0
+          ? medRr
+          : Math.min(1.6, Math.max(0.4, rrs[i - 1]!));
       const ampScale = Math.min(
-        1.6,
-        Math.max(0.45, peak.amp / Math.max(medianAmp, 1)),
+        1.5,
+        Math.max(0.5, Math.abs(peak.amp) / Math.max(medianAmp, 1)),
       );
-      const tR = peak.index / sampleRate;
-      paintBeatAt(out, sampleRate, tR, ampScale);
+      paintEcgsynBeatAt(
+        out,
+        sampleRate,
+        peak.index / sampleRate,
+        rr,
+        ampScale,
+      );
     }
     return out.map((v) => Math.round(v));
   }
 
-  // Pocos picos aún: pacing regular con FC de los datos (o fallback).
   const bpm =
     estimateHrForDisplay(pts, sampleRate) ?? opts?.fallbackBpm ?? 72;
   const synth = buildSinusRhythmWave(pts.length, bpm, sampleRate);
-  // Re-centra a la baseline real para que no “salte” de escala.
   const synthMean =
     synth.reduce((a, b) => a + b, 0) / Math.max(1, synth.length);
-  const shift = baseline - synthMean;
+  const shift = base - synthMean;
   return synth.map((v) => Math.round(v + shift));
 }
 
