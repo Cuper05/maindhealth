@@ -75,11 +75,16 @@ Fase cero = pasada ida y vuelta con extensión impar en los bordes (lo mismo que
 
 | Método | Resultado |
 |---|---|
-| Umbralizado wavelet (SWT sym4, 5 niveles, umbral universal) | Con SNR bajo borra el QRS y deja una ondulación suave. Descartado. |
-| Bandas más cerradas (1–20 Hz «cirugía», 2–18 Hz) | No quitan el artefacto de movimiento (está en la misma banda que el ECG) y redondean el QRS. Descartado. |
+| Umbralizado wavelet (SWT sym4 / db6 / coif5, umbral universal) | En electrodo seco ayuda al ruido de **alta** frecuencia ([Frontiers 2024, dry-electrode DWT](https://www.frontiersin.org/journals/signal-processing/articles/10.3389/frsip.2024.1396077/full)). Sobre nuestras capturas con movimiento de dedos **no cambia** el cociente QRS/banda baja: el artefacto está en 0.5–10 Hz, no en los detalles finos. Descartado para este aparato. |
+| Bandas más cerradas (0.67–25, 0.67–18, 1–25 «cirugía») | Bajan un poco el hiss >15 Hz; no recuperan morfología PQRST cuando domina el movimiento. |
+| Filtro Hampel (despikes vs mediana local) | En la captura 10:42 recortó energía del QRS y empeoró QRS/banda-baja (0.48 → 0.42). Descartado. |
 | Mediana en dos etapas para la línea base | Resultado parecido al pasa-altas, pero no lineal. Se dejó el pasa-altas. |
 | Curtosis (kSQI) para elegir el mejor tramo | Un solo artefacto grande da curtosis alta. Se usa la correlación con plantilla. |
-| Filtro de Kalman, promedio de latidos como «vista paciente», plantillas ECGSYN | Eran reconstrucciones, no la medición. Eliminados del código. |
+| Filtro de Kalman, plantillas ECGSYN, «interpretación sinusal» | Reconstrucciones, no la medición. Eliminados. |
+| Deep learning / CNN para electrode motion | Requiere entrenamiento con ruido etiquetado y otra señal de referencia; no aplica al kiosko actual ([IEEE Access 2022](https://doi.org/10.1109/access.2022.3176971)). |
+| Filtrado adaptativo con acelerómetro | Efectivo en wearables, pero el MD100C_P **no entrega** acelerometría ([revisión MA capacitivo, PMC11568998](https://pmc.ncbi.nlm.nih.gov/articles/PMC11568998/)). |
+
+**Conclusión de la literatura y de las pruebas:** el artefacto de movimiento / contacto de electrodo seco **comparte banda con el ECG**. Los filtros lineales, wavelet de detalle fino y Hampel no pueden inventar un PQRST que no está en la medición. Lo que sí funciona es buen contacto (dedos firmes **sin apretar**, manos apoyadas) — en capturas así (p. ej. 08:47) el filtro de monitor ya muestra QRS reales.
 
 ## 5. Límite físico (lo que el software no arregla)
 
