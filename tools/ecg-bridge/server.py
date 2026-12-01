@@ -509,6 +509,7 @@ async def measure_once() -> dict[str, Any]:
             capture_path = _save_capture(wave, total, measured_rate, packets)
             rhythm = "Trazado ECG registrado (MD100C_P)"
             set_progress("idle", f"{rhythm} · {total} puntos")
+            device_hr = _device_hr_median()
             out: dict[str, Any] = {
                 "ok": True,
                 "rhythm": rhythm,
@@ -520,6 +521,11 @@ async def measure_once() -> dict[str, Any]:
                 "source": "md100c_p",
                 "address": TARGET_ADDRESS,
             }
+            # FC del byte de estado: solo referencia; el kiosko la cruza si SQI bueno.
+            if device_hr is not None:
+                out["deviceHr"] = device_hr
+            if measured_rate is not None:
+                out["measuredRateHz"] = measured_rate
             if capture_path:
                 out["capturePath"] = capture_path
             return out

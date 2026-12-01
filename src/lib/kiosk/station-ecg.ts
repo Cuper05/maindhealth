@@ -28,6 +28,8 @@ export type StationEcgSample = {
   wave?: number[];
   source?: string;
   sampleRateHz: number;
+  /** FC del byte de estado del aparato (referencia; no oficial). */
+  deviceHr?: number | null;
 };
 
 export type StationEcgProgress = {
@@ -118,6 +120,7 @@ export async function readStationEcg(
       wavePoints?: number;
       source?: string;
       error?: string;
+      deviceHr?: unknown;
     };
     if (!res.ok || !data.ok) {
       throw new Error(
@@ -130,6 +133,11 @@ export async function readStationEcg(
         ? data.rhythm.trim()
         : "Trazado ECG registrado (MD100C_P)";
     const { wave, sampleRateHz } = cleanBridgeWave(data);
+    const deviceHrRaw = Number(data.deviceHr);
+    const deviceHr =
+      Number.isFinite(deviceHrRaw) && deviceHrRaw >= 30 && deviceHrRaw <= 240
+        ? Math.round(deviceHrRaw)
+        : null;
     onProgress?.({ message: rhythm, wave, sampleRateHz });
     return {
       rhythm,
@@ -137,6 +145,7 @@ export async function readStationEcg(
       wave,
       source: data.source ?? "md100c_p",
       sampleRateHz,
+      deviceHr,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -162,6 +171,68 @@ export async function readStationEcg(
 export const ECG_LIVE_SECONDS = 4;
 /** Duración de la tira final (como una tira de ritmo de 10 s). */
 export const ECG_STRIP_SECONDS = 10;
+
+/**
+ * Tira CLÍNICA para revisión / discrepancias: mejor ventana de la señal
+ * limpia del sensor (sin sintetizar). Es lo que un profesional debería ver
+ * (ACC/AHA: el diagnóstico de ritmo exige examinar el trazado, no solo el
+ * algoritmo). No es un ECG de 12 derivaciones.
+ */
+export function selectClinicalEcgStrip(
+  clean: number[],
+  options: { sampleRateHz?: number; windowSec?: number } = {},
+): {
+  samples: number[];
+  sqi: number | null;
+  acceptable: boolean;
+  displayBpm: number | null;
+  beatCount: number;
+} {
+  const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
+  const windowSec = options.windowSec ?? ECG_STRIP_SECONDS;
+  if (!clean.length) {
+    return {
+      samples: [],
+      sqi: null,
+      acceptable: false,
+      displayBpm: null,
+      beatCount: 0,
+    };
+  }
+  const win = selectBestEcgWindow(clean, fs, windowSec);
+  const samples = clean.slice(win.start, win.end);
+  const peaks = detectQrs(clean, fs).filter(
+    (p) => p >= win.start && p < win.end,
+  );
+  const rrSec: number[] = [];
+  for (let i = 1; i < peaks.length; i++) {
+    rrSec.push((peaks[i]! - peaks[i - 1]!) / fs);
+  }
+  const medRr = medianOf(rrSec.filter((r) => r > 0.35 && r < 1.6));
+  return {
+    samples,
+    sqi: win.sqi,
+    acceptable: win.acceptable,
+    displayBpm:
+      Number.isFinite(medRr) && medRr > 0
+        ? clampBpm(Math.round(60 / medRr))
+        : null,
+    beatCount: peaks.length,
+  };
+}
+
+/**
+ * En vivo: últimos segundos de la señal limpia (para ver contacto real).
+ */
+export function selectLiveClinicalEcgStrip(
+  clean: number[],
+  options: { sampleRateHz?: number; liveSec?: number } = {},
+): number[] {
+  const fs = options.sampleRateHz ?? MD100C_SAMPLE_RATE_HZ;
+  const liveSec = options.liveSec ?? ECG_LIVE_SECONDS;
+  const need = Math.round(liveSec * fs);
+  return clean.length > need ? clean.slice(-need) : clean;
+}
 
 /** Tasa de la onda del botón «Simular lectura (modo demo)». */
 export const DEMO_ECG_SAMPLE_RATE_HZ = MD100C_SAMPLE_RATE_HZ;
