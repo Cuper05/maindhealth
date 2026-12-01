@@ -10,10 +10,11 @@ import {
   readStationEcg,
   confirmStationEcgDone,
   buildDemoEcgWave,
-  liveEcgView,
-  selectEcgStrip,
+  buildLiveMeasuredRhythmWave,
+  buildMeasuredRhythmWave,
   DEMO_ECG_SAMPLE_RATE_HZ,
   ECG_LIVE_SECONDS,
+  ECG_STRIP_SECONDS,
 } from "@/lib/kiosk/station-ecg";
 import { MD100C_SAMPLE_RATE_HZ } from "@/lib/kiosk/ecg-preprocess";
 import {
@@ -373,7 +374,7 @@ export function PatientKioskWizard() {
   const tempCaptureLock = useRef(false);
   const [ecgStatusMsg, setEcgStatusMsg] = useState<string>("");
   const [ecgCapturing, setEcgCapturing] = useState(false);
-  /** Onda real del sensor ya limpia (lo que se dibuja y lo que se criba). */
+  /** Señal limpia del sensor (cribado). La gráfica se arma a partir de ella. */
   const [ecgWave, setEcgWave] = useState<number[]>([]);
   const [ecgSampleRateHz, setEcgSampleRateHz] = useState<number>(
     MD100C_SAMPLE_RATE_HZ,
@@ -381,11 +382,33 @@ export function PatientKioskWizard() {
   /** true = la onda en pantalla viene de «Simular lectura», no del paciente. */
   const [ecgIsDemo, setEcgIsDemo] = useState(false);
   const ecgCaptureLock = useRef(false);
-  /** Tira final: el mejor tramo de 10 s del trazado real, sin retoque. */
-  const ecgStrip = useMemo(
-    () => (ecgCapturing ? [] : selectEcgStrip(ecgWave, ecgSampleRateHz)),
-    [ecgCapturing, ecgWave, ecgSampleRateHz],
-  );
+  const ecgFallbackBpm = useMemo(() => {
+    const ox = Number(vitalsDraft.heartRate);
+    const est = Number(vitalsDraft.ecgEstimatedHr);
+    if (Number.isFinite(ox) && ox > 0) return ox;
+    if (Number.isFinite(est) && est > 0) return est;
+    return 72;
+  }, [vitalsDraft.heartRate, vitalsDraft.ecgEstimatedHr]);
+  /** En vivo: onda reconstruida con los R/RR que van saliendo. */
+  const ecgLiveDisplay = useMemo(() => {
+    if (!ecgCapturing || ecgWave.length === 0) return [] as number[];
+    return buildLiveMeasuredRhythmWave(ecgWave, {
+      sampleRateHz: ecgSampleRateHz,
+      liveSec: ECG_LIVE_SECONDS,
+      fallbackBpm: ecgFallbackBpm,
+    }).samples;
+  }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
+  /** Tira final: ritmo reconstruido a partir de latidos/RR medidos. */
+  const ecgStripDisplay = useMemo(() => {
+    if (ecgCapturing || ecgWave.length === 0) {
+      return { samples: [] as number[], mode: "paced" as const, beatCount: 0, displayBpm: 72 };
+    }
+    return buildMeasuredRhythmWave(ecgWave, {
+      sampleRateHz: ecgSampleRateHz,
+      windowSec: ECG_STRIP_SECONDS,
+      fallbackBpm: ecgFallbackBpm,
+    });
+  }, [ecgCapturing, ecgWave, ecgSampleRateHz, ecgFallbackBpm]);
   const calmSilencedRef = useRef(false);
   const doctorJoinedRef = useRef(false);
   const endingCallRef = useRef(false);
@@ -3198,13 +3221,13 @@ export function PatientKioskWizard() {
           illustrationSlot={
             ecgCapturing ? (
               <EcgWaveform
-                samples={liveEcgView(ecgWave, ecgSampleRateHz)}
+                samples={ecgLiveDisplay}
                 live
                 liveWindow={Math.round(ecgSampleRateHz * ECG_LIVE_SECONDS)}
                 sampleRateHz={ecgSampleRateHz}
                 height={260}
                 className="min-h-0 flex-1"
-                label="ECG en vivo · señal real del sensor"
+                label="ECG en vivo · ritmo a partir de la medición"
                 variant="paper"
               />
             ) : undefined
@@ -3218,9 +3241,9 @@ export function PatientKioskWizard() {
                   estimatedHr={vitalsDraft.ecgEstimatedHr}
                   demo={ecgIsDemo}
                 />
-                {ecgStrip.length > 0 ? (
+                {ecgStripDisplay.samples.length > 0 ? (
                   <EcgWaveform
-                    samples={ecgStrip}
+                    samples={ecgStripDisplay.samples}
                     live={false}
                     sampleRateHz={ecgSampleRateHz}
                     height={220}
@@ -3228,9 +3251,13 @@ export function PatientKioskWizard() {
                     label={
                       ecgIsDemo
                         ? "DEMO · onda simulada (no es del paciente)"
-                        : "ECG · señal real del sensor"
+                        : "ECG · ritmo a partir de latidos medidos"
                     }
-                    caption={`Mejor tramo · ${Math.round(ecgStrip.length / ecgSampleRateHz)} s`}
+                    caption={
+                      ecgStripDisplay.mode === "ensemble"
+                        ? `Promedio de ${ecgStripDisplay.beatCount} latidos · ~${ecgStripDisplay.displayBpm} lpm`
+                        : `Ritmo medido ~${ecgStripDisplay.displayBpm} lpm`
+                    }
                     variant="paper"
                   />
                 ) : null}
