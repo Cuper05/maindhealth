@@ -46,6 +46,9 @@ next-env.d.ts
 # clinical document uploads
 /storage/
 
+# capturas crudas ECG (iteración de algoritmos)
+/tools/ecg-bridge/captures/
+
 .vercel
 .env*
 
