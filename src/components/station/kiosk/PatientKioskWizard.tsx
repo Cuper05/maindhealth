@@ -435,6 +435,11 @@ export function PatientKioskWizard() {
   const calmSilencedRef = useRef(false);
   const doctorJoinedRef = useRef(false);
   const endingCallRef = useRef(false);
+  /**
+   * Generación de atención: sube en «Nueva atención» / inicio.
+   * Las lecturas o polls en vuelo de la atención anterior se ignoran.
+   */
+  const flowEpochRef = useRef(0);
   /** Evita procesar dos veces el retorno de Stripe Checkout. */
   const stripeReturnHandledRef = useRef(false);
   /** Evita que el toque de «Continuar» (paso 2) dispare el submit del paso 3 (mismo sitio táctil). */
@@ -572,10 +577,13 @@ export function PatientKioskWizard() {
     setAppointment(null);
     setError(null);
     setDeviceStatus("idle");
+    // No arrastrar síntomas/antecedentes del intento anterior al cambiar de identidad.
+    setClinical(emptyClinical());
     await goToStep("identification", {
       patientType: null,
       patientId: null,
       appointmentId: null,
+      clinicalDraft: {},
     });
   }, [goToStep]);
 
@@ -627,7 +635,11 @@ export function PatientKioskWizard() {
         doctorName: result.doctorName,
       });
       setPatientType(type);
-      setClinical((c) => ({ ...c, consentSignerName: result.patientName }));
+      // Nueva identidad: no heredar síntomas/antecedentes del paciente anterior.
+      setClinical({
+        ...emptyClinical(),
+        consentSignerName: result.patientName,
+      });
       setDataConfirmed(true);
     },
     [],
@@ -707,8 +719,13 @@ export function PatientKioskWizard() {
           setPatientType(null);
           setVitalsDraft({});
           setClinical(emptyClinical());
+          setRegistrationDraft(emptyRegistrationDraft());
+          setLoginDraft(emptyLoginDraft());
+          setLookupDraft(emptyLookupDraft());
+          setProfileDraft(emptyProfileDraft());
           setAssessment(null);
           setShowPrescription(false);
+          setSelectedService(null);
           setPaymentOrder(null);
           setPaymentStatus("unpaid");
           setReceiptEmail("");
@@ -717,6 +734,10 @@ export function PatientKioskWizard() {
           setDeviceStatus("idle");
           setCrisisMode(false);
           setCrisisIntent(false);
+          setIdMode("choose");
+          setRegPage(1);
+          setAntePage(1);
+          setEditReturnStep(null);
         } else {
           setStep(restoredStep);
           setVoiceEnabled(true);
@@ -890,11 +911,14 @@ export function PatientKioskWizard() {
     if (!appointmentId || !VITAL_STEPS.includes(step)) return;
     // Oxígeno se lee con el servicio local (botón); el poll ocultaba el botón al poner "reading".
     if (step === "oxygen") return;
+    const epoch = flowEpochRef.current;
     const timer = setInterval(async () => {
       try {
         const { draft } = await kioskApi.pollReadings(appointmentId);
+        if (flowEpochRef.current !== epoch) return;
         if (Object.keys(draft).length === 0) return;
         setVitalsDraft((prev) => {
+          if (flowEpochRef.current !== epoch) return prev;
           const next = { ...prev, ...draft };
           const complete = vitalsCompleteForStep(step, next);
           if (complete) setDeviceStatus("done");
@@ -1012,8 +1036,14 @@ export function PatientKioskWizard() {
     setBusy(true);
     setError(null);
     setVoiceEnabled(true);
+    flowEpochRef.current += 1;
+    void cancelStationEcg();
+    oxygenCaptureLock.current = false;
+    scaleCaptureLock.current = false;
+    bpCaptureLock.current = false;
+    ecgCaptureLock.current = false;
     try {
-      // Asegura no arrastrar paciente/vitals de una sesión anterior en memoria.
+      // Asegura no arrastrar paciente/vitals de una sesión anterior en memoria ni en cookie.
       setPatient(null);
       setAppointment(null);
       setAppointmentId(null);
@@ -1032,9 +1062,22 @@ export function PatientKioskWizard() {
       setReceiptEmail("");
       setStripePay(null);
       setDataConfirmed(false);
+      setClinicalError(null);
+      setEditReturnStep(null);
+      setHighlightSymptomGaps(false);
       setDeviceStatus("idle");
       setOxygenStatus("");
       setOxygenCapturing(false);
+      setScaleStatus("");
+      setScaleCapturing(false);
+      setBpStatus("");
+      setBpCapturing(false);
+      setTempStatus("");
+      setTempCapturing(false);
+      setEcgStatusMsg("");
+      setEcgCapturing(false);
+      setEcgWave([]);
+      setEcgIsDemo(false);
       setCrisisMode(false);
       setCrisisIntent(false);
       setCallEnded(false);
@@ -1042,7 +1085,14 @@ export function PatientKioskWizard() {
       setIdMode("choose");
       setRegPage(1);
       setAntePage(1);
+      calmSilencedRef.current = false;
+      doctorJoinedRef.current = false;
       endingCallRef.current = false;
+      try {
+        await kioskApi.resetSession();
+      } catch {
+        /* sin cookie previa */
+      }
       await kioskApi.startSession();
       await goToStep("service");
     } catch (e) {
@@ -1056,6 +1106,8 @@ export function PatientKioskWizard() {
   async function handleCrisis() {
     setBusy(true);
     setError(null);
+    flowEpochRef.current += 1;
+    void cancelStationEcg();
     setCrisisIntent(true);
     setCrisisMode(false);
     setDoctorJoined(false);
@@ -1064,12 +1116,32 @@ export function PatientKioskWizard() {
     endingCallRef.current = false;
     stopKioskVoice();
     setVoiceEnabled(true);
+    setPatient(null);
+    setAppointment(null);
+    setAppointmentId(null);
+    setPatientType(null);
+    setVitalsDraft({});
+    setClinical(emptyClinical());
+    setAssessment(null);
+    setShowPrescription(false);
+    setSelectedService(null);
+    setDataConfirmed(false);
     setReceiptEmail("");
     setStripePay(null);
     setPaymentOrder(null);
     setPaymentStatus("unpaid");
     setRegistrationDraft(emptyRegistrationDraft());
+    setLoginDraft(emptyLoginDraft());
+    setLookupDraft(emptyLookupDraft());
+    setProfileDraft(emptyProfileDraft());
+    setIdMode("choose");
+    setRegPage(1);
     try {
+      try {
+        await kioskApi.resetSession();
+      } catch {
+        /* sin cookie previa */
+      }
       await kioskApi.startSession();
       await kioskApi.patchSession({
         clinicalDraft: {
@@ -1251,14 +1323,17 @@ export function PatientKioskWizard() {
         email: found.email,
       });
       setProfileDraft(emptyProfileDraft());
+      setLookupDraft(emptyLookupDraft());
+      const freshClinical = {
+        ...emptyClinical(),
+        consentSignerName: visit.patientName,
+      };
+      setClinical(freshClinical);
       await kioskApi.patchSession({
         patientId: visit.patientId,
         appointmentId: visit.appointmentId,
         patientType: "returning",
-        clinicalDraft: {
-          ...clinical,
-          consentSignerName: visit.patientName,
-        },
+        clinicalDraft: freshClinical,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "No encontrado");
@@ -1326,14 +1401,17 @@ export function PatientKioskWizard() {
       });
       setRegistrationDraft(emptyRegistrationDraft());
       setRegPage(1);
+      // Corrección desde resumen: conservar síntomas. Alta nueva: borrador limpio.
+      const nextClinical = {
+        ...(editReturnStep ? clinical : emptyClinical()),
+        consentSignerName: result.patientName,
+      };
+      setClinical(nextClinical);
       await kioskApi.patchSession({
         patientId: result.patientId,
         appointmentId: result.appointmentId,
         patientType: "new",
-        clinicalDraft: {
-          ...clinical,
-          consentSignerName: result.patientName,
-        },
+        clinicalDraft: nextClinical,
       });
       if (await finishEditAndReturn()) return;
       await goToStep("symptoms");
@@ -1357,10 +1435,11 @@ export function PatientKioskWizard() {
         ...result.patient,
         hasKioskLogin: true,
       });
-      setClinical((prev) => ({
-        ...clinicalWithAntecedents(prev, result.antecedents),
+      const loggedClinical = {
+        ...clinicalWithAntecedents(emptyClinical(), result.antecedents),
         consentSignerName: result.patientName,
-      }));
+      };
+      setClinical(loggedClinical);
       setLoginDraft(emptyLoginDraft());
       const paidOrPatientEmail = (
         result.patient.email?.includes("@")
@@ -1385,10 +1464,7 @@ export function PatientKioskWizard() {
         patientId: result.patientId,
         appointmentId: result.appointmentId,
         patientType: "returning",
-        clinicalDraft: {
-          ...clinicalWithAntecedents(clinical, result.antecedents),
-          consentSignerName: result.patientName,
-        },
+        clinicalDraft: loggedClinical,
       });
       await goToStep("symptoms");
     } catch (err) {
@@ -1670,6 +1746,7 @@ export function PatientKioskWizard() {
       await confirmStationEcgDone();
       return;
     }
+    const epoch = flowEpochRef.current;
     ecgCaptureLock.current = true;
     setError(null);
     setEcgCapturing(true);
@@ -1681,7 +1758,9 @@ export function PatientKioskWizard() {
     try {
       // Cancela cualquier /read colgada del bridge y arranca una nueva.
       await cancelStationEcg();
+      if (flowEpochRef.current !== epoch) return;
       const sample = await readStationEcg((progress) => {
+        if (flowEpochRef.current !== epoch) return;
         if (progress.sampleRateHz) setEcgSampleRateHz(progress.sampleRateHz);
         if (progress.wave && progress.wave.length > 0) {
           setEcgWave(progress.wave);
@@ -1696,6 +1775,7 @@ export function PatientKioskWizard() {
           setEcgStatusMsg(progress.message);
         }
       });
+      if (flowEpochRef.current !== epoch) return;
       const wave = sample.wave && sample.wave.length > 0 ? sample.wave : [];
       if (wave.length > 0) setEcgWave(wave);
       setEcgSampleRateHz(sample.sampleRateHz);
@@ -1743,18 +1823,22 @@ export function PatientKioskWizard() {
       };
       setVitalsDraft((prev) => ({ ...prev, ...patch }));
       await kioskApi.patchVitals(patch, "done");
+      if (flowEpochRef.current !== epoch) return;
       setDeviceStatus("done");
       setEcgLiveNoisy(false);
       setEcgStatusMsg(cribadoSummary);
     } catch (err) {
+      if (flowEpochRef.current !== epoch) return;
       setDeviceStatus("retry");
       const msg = err instanceof Error ? err.message : "No se pudo leer el ECG";
       setEcgLiveNoisy(true);
       setEcgStatusMsg(msg);
       setError(msg);
     } finally {
-      setEcgCapturing(false);
-      ecgCaptureLock.current = false;
+      if (flowEpochRef.current === epoch) {
+        setEcgCapturing(false);
+        ecgCaptureLock.current = false;
+      }
     }
   }, [vitalsDraft.heartRate]);
 
@@ -1908,7 +1992,15 @@ export function PatientKioskWizard() {
   async function resetKiosk() {
     setBusy(true);
     setError(null);
-    // Limpiar UI de inmediato (aunque falle la API) para “Imprimir y finalizar”.
+    flowEpochRef.current += 1;
+    const epoch = flowEpochRef.current;
+    void cancelStationEcg();
+    oxygenCaptureLock.current = false;
+    scaleCaptureLock.current = false;
+    bpCaptureLock.current = false;
+    ecgCaptureLock.current = false;
+    // Limpiar UI de inmediato (aunque falle la API) para “Imprimir y finalizar”
+    // y para que «Nueva atención» no deje datos del paciente anterior.
     const clearLocal = () => {
       setStep("welcome");
       setPatient(null);
@@ -1935,6 +2027,16 @@ export function PatientKioskWizard() {
       setDeviceStatus("idle");
       setOxygenStatus("");
       setOxygenCapturing(false);
+      setScaleStatus("");
+      setScaleCapturing(false);
+      setBpStatus("");
+      setBpCapturing(false);
+      setTempStatus("");
+      setTempCapturing(false);
+      setEcgStatusMsg("");
+      setEcgCapturing(false);
+      setEcgWave([]);
+      setEcgIsDemo(false);
       setVoiceEnabled(false);
       setCrisisMode(false);
       setCrisisIntent(false);
@@ -1948,13 +2050,16 @@ export function PatientKioskWizard() {
       setAntePage(1);
       stopKioskVoice();
     };
+    clearLocal();
     try {
       await kioskApi.resetSession();
     } catch (e) {
       console.warn("[kiosk] resetSession", e);
     } finally {
-      clearLocal();
-      setBusy(false);
+      if (flowEpochRef.current === epoch) {
+        clearLocal();
+        setBusy(false);
+      }
     }
   }
 
@@ -2346,13 +2451,18 @@ export function PatientKioskWizard() {
                     setRegPage(1);
                     setIdMode("new");
                     const paidEmail = receiptEmail.trim().toLowerCase();
-                    if (paidEmail.includes("@")) {
-                      setRegistrationDraft((d) => ({
-                        ...d,
-                        email: d.email.trim() ? d.email : paidEmail,
-                      }));
-                    }
-                    await kioskApi.patchSession({ patientType: "new" });
+                    // Alta limpia: no reutilizar nombre/datos de un paciente anterior.
+                    setRegistrationDraft({
+                      ...emptyRegistrationDraft(),
+                      email: paidEmail.includes("@") ? paidEmail : "",
+                    });
+                    setClinical(emptyClinical());
+                    await kioskApi.patchSession({
+                      patientType: "new",
+                      patientId: null,
+                      appointmentId: null,
+                      clinicalDraft: {},
+                    });
                     await goToStep("registration");
                   }}
                 />
@@ -2364,7 +2474,16 @@ export function PatientKioskWizard() {
                   onClick={async () => {
                     setPatientType("returning");
                     setIdMode("returning");
-                    await kioskApi.patchSession({ patientType: "returning" });
+                    setPatient(null);
+                    setDataConfirmed(false);
+                    setLookupDraft(emptyLookupDraft());
+                    setClinical(emptyClinical());
+                    await kioskApi.patchSession({
+                      patientType: "returning",
+                      patientId: null,
+                      appointmentId: null,
+                      clinicalDraft: {},
+                    });
                     await goToStep("registration");
                   }}
                 />
@@ -2373,7 +2492,13 @@ export function PatientKioskWizard() {
                   title="Entrar con usuario y contraseña"
                   subtitle="Si ya creó su perfil en una visita anterior"
                   icon="🔑"
-                  onClick={() => setIdMode("login")}
+                  onClick={() => {
+                    setPatient(null);
+                    setDataConfirmed(false);
+                    setLoginDraft(emptyLoginDraft());
+                    setClinical(emptyClinical());
+                    setIdMode("login");
+                  }}
                 />
                 <BigChoice
                   compact
@@ -2386,7 +2511,14 @@ export function PatientKioskWizard() {
                     setPatient(null);
                     setDataConfirmed(false);
                     setProfileDraft(emptyProfileDraft());
-                    await kioskApi.patchSession({ patientType: "returning" });
+                    setLookupDraft(emptyLookupDraft());
+                    setClinical(emptyClinical());
+                    await kioskApi.patchSession({
+                      patientType: "returning",
+                      patientId: null,
+                      appointmentId: null,
+                      clinicalDraft: {},
+                    });
                     await goToStep("registration");
                     speakKiosk(
                       "Busque su expediente con teléfono, correo o número de expediente. Luego podrá crear un usuario y contraseña nuevos.",
