@@ -29,7 +29,6 @@ import {
   ecgFlagsToCsv,
 } from "@/lib/kiosk/ecg-wave-screen";
 import { EcgWaveform } from "./EcgWaveform";
-import { EcgScreenChips } from "./EcgScreenChips";
 import { readStationScale } from "@/lib/kiosk/station-scale";
 import { confirmStationBpDone, readStationBp } from "@/lib/kiosk/station-bp";
 import { readStationThermometer } from "@/lib/kiosk/station-thermometer";
@@ -71,7 +70,6 @@ import {
   OXYGEN_VOICE_STEPS,
   TEMPERATURE_VOICE_STEPS,
   ECG_VOICE_STEPS,
-  ECG_CONTACT_CHECKLIST,
   speakKiosk,
   speakKioskError,
   stopKioskVoice,
@@ -3418,7 +3416,6 @@ export function PatientKioskWizard() {
           title="Electrocardiograma"
           instruction=""
           steps={[...ECG_VOICE_STEPS]}
-          tips={[...ECG_CONTACT_CHECKLIST]}
           illustration="ecg"
           deviceStatus={resolveVitalUiStatus(deviceStatus, Boolean(vitalsDraft.ecgStatus))}
           referenceRanges={[VITAL_RANGE_COPY.ecg, VITAL_RANGE_COPY.ecgHr]}
@@ -3473,13 +3470,6 @@ export function PatientKioskWizard() {
           extra={
             vitalsDraft.ecgStatus === "done" && !ecgCapturing ? (
               <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-hidden">
-                <EcgScreenChips
-                  quality={vitalsDraft.ecgQuality}
-                  flagsCsv={vitalsDraft.ecgFlags}
-                  estimatedHr={vitalsDraft.ecgEstimatedHr}
-                  oximeterHr={vitalsDraft.heartRate}
-                  demo={ecgIsDemo}
-                />
                 {ecgStripDisplay.samples.length > 0 ? (
                   <EcgWaveform
                     samples={ecgStripDisplay.samples}
@@ -3522,9 +3512,7 @@ export function PatientKioskWizard() {
               </div>
             ) : ecgCapturing && ecgStatusMsg ? (
               <p
-                className={`shrink-0 text-center text-base font-medium xl:text-lg ${
-                  ecgLiveNoisy ? "text-amber-900" : "text-teal-800"
-                }`}
+                className={`shrink-0 text-center text-base font-medium text-teal-800 xl:text-lg`}
               >
                 {ecgStatusMsg}
               </p>
