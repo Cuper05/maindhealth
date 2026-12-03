@@ -64,3 +64,5 @@ npm run once
 ## Nota
 
 El CMS50D+ es **spot-check** (medición puntual), no monitoreo continuo. El puente toma una lectura estable y la envía.
+
+Durante `POST /read`, `GET /progress` reporta `remainingSeconds` (warmup ~4 s + meseta ~3 s) para el conteo en el kiosco.

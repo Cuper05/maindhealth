@@ -6,22 +6,106 @@
 
 const BRIDGE_URL = "http://127.0.0.1:3927";
 
+/** Duración típica de la muestra (warmup + meseta) si el bridge no reporta progreso. */
+export const OXIMETER_SAMPLE_SECONDS = 7;
+
 export type StationOximeterSample = {
   spo2: number;
   hr: number;
 };
 
+export type StationOximeterProgress = {
+  message?: string;
+  /** Segundos que faltan para terminar la muestra. */
+  remainingSeconds?: number | null;
+  hasSignal?: boolean;
+};
+
+function formatWaitHint(remainingSeconds: number | null | undefined): string {
+  if (remainingSeconds == null) return "";
+  if (remainingSeconds <= 0) {
+    return " (o espere unos segundos más para terminar la medición)";
+  }
+  const n = Math.max(1, Math.round(remainingSeconds));
+  return ` (o espere ${n} segundos para terminar la medición)`;
+}
+
+export function oximeterWaitHint(remainingSeconds: number | null | undefined): string {
+  return formatWaitHint(remainingSeconds).trim();
+}
+
 export async function readStationOximeter(
-  onProgress?: (msg: string) => void,
+  onProgress?: (progress: StationOximeterProgress) => void,
 ): Promise<StationOximeterSample> {
-  onProgress?.("Contactando servicio local del oxímetro…");
+  const startedAt = Date.now();
+
+  const emit = (patch: StationOximeterProgress) => {
+    const remaining =
+      patch.remainingSeconds != null
+        ? patch.remainingSeconds
+        : Math.max(
+            0,
+            OXIMETER_SAMPLE_SECONDS - Math.floor((Date.now() - startedAt) / 1000),
+          );
+    const base =
+      patch.message?.trim() ||
+      "Espere con el dedo puesto: guardamos cuando SpO₂ se estabilice.";
+    onProgress?.({
+      ...patch,
+      remainingSeconds: remaining,
+      message: `${base}${formatWaitHint(remaining)}`,
+    });
+  };
+
+  emit({
+    message: "Contactando servicio local del oxímetro…",
+    remainingSeconds: OXIMETER_SAMPLE_SECONDS,
+  });
 
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 70000);
+  const poll = setInterval(() => {
+    void (async () => {
+      try {
+        const res = await fetch(`${BRIDGE_URL}/progress`, { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          message?: string;
+          remainingSeconds?: unknown;
+          hasSignal?: unknown;
+        };
+        const remainingRaw = Number(data.remainingSeconds);
+        const remaining = Number.isFinite(remainingRaw)
+          ? Math.max(0, Math.round(remainingRaw))
+          : Math.max(
+              0,
+              OXIMETER_SAMPLE_SECONDS - Math.floor((Date.now() - startedAt) / 1000),
+            );
+        emit({
+          message:
+            typeof data.message === "string" && data.message.trim()
+              ? data.message.trim()
+              : undefined,
+          remainingSeconds: remaining,
+          hasSignal: data.hasSignal === true,
+        });
+      } catch {
+        // Bridge sin /progress o caído: conteo local de respaldo.
+        emit({
+          remainingSeconds: Math.max(
+            0,
+            OXIMETER_SAMPLE_SECONDS - Math.floor((Date.now() - startedAt) / 1000),
+          ),
+        });
+      }
+    })();
+  }, 400);
+
   try {
-    onProgress?.(
-      "Espere con el dedo puesto: guardamos cuando SpO₂ se estabilice unos segundos.",
-    );
+    emit({
+      message: "Espere con el dedo puesto: guardamos cuando SpO₂ se estabilice.",
+      remainingSeconds: OXIMETER_SAMPLE_SECONDS,
+    });
     const res = await fetch(`${BRIDGE_URL}/read`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -48,7 +132,11 @@ export async function readStationOximeter(
         "La lectura no es confiable. Ajuste el dedo (uñas largas: de costado) y vuelva a leer.",
       );
     }
-    onProgress?.(`Lectura estable: SpO₂ ${spo2}% · FC ${hr}`);
+    onProgress?.({
+      message: `Lectura estable: SpO₂ ${spo2}% · FC ${hr}`,
+      remainingSeconds: 0,
+      hasSignal: true,
+    });
     return { spo2, hr };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -65,6 +153,7 @@ export async function readStationOximeter(
     }
     throw err instanceof Error ? err : new Error(msg);
   } finally {
+    clearInterval(poll);
     clearTimeout(timer);
   }
 }

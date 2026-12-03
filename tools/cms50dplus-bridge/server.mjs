@@ -83,6 +83,11 @@ function parseLoose(buffer) {
   return readings;
 }
 
+/** Calentamiento mínimo + meseta estable ≈ duración de la muestra útil. */
+const WARMUP_MS = 4000;
+const STABLE_WINDOW_MS = 3000;
+const SAMPLE_TARGET_MS = WARMUP_MS + STABLE_WINDOW_MS;
+
 /**
  * Acepta cuando SpO2 ya casi no se mueve (±1) en los ultimos ~3 s.
  * (Antes fallaba: need=8 con throttle 250ms nunca llegaba a span 2.5s.)
@@ -92,9 +97,9 @@ function stableOf(window) {
   const latestAt = window[window.length - 1].at;
   const firstAt = window[0].at;
   // Calentamiento: al menos 4 s desde el primer paquete util.
-  if (latestAt - firstAt < 4000) return null;
+  if (latestAt - firstAt < WARMUP_MS) return null;
 
-  const slice = window.filter((r) => latestAt - r.at <= 3000);
+  const slice = window.filter((r) => latestAt - r.at <= STABLE_WINDOW_MS);
   if (slice.length < 6) return null;
 
   const spo2Vals = slice.map((r) => r.spo2);
@@ -108,6 +113,15 @@ function stableOf(window) {
   const hr = hrSorted[Math.floor(hrSorted.length / 2)];
   if (hr < 40 || hr > 180) return null;
   return { spo2, hr };
+}
+
+/** Segundos que faltan para completar la muestra (warmup + meseta). */
+function remainingSampleSeconds(window, now = Date.now()) {
+  if (!window.length) return Math.ceil(SAMPLE_TARGET_MS / 1000);
+  const firstAt = window[0].at;
+  const leftMs = firstAt + SAMPLE_TARGET_MS - now;
+  if (leftMs <= 0) return 1; // aún estabilizando
+  return Math.max(1, Math.ceil(leftMs / 1000));
 }
 
 /** Parsea solo bytes nuevos y consume paquetes del buffer. */
@@ -246,6 +260,12 @@ async function readOnce(maxMs = 35000) {
       let buffer = Buffer.alloc(0);
       let bytes = 0;
       const baudBudget = Math.min(remaining, 28000);
+      setLiveProgress({
+        busy: true,
+        hasSignal: false,
+        remainingSeconds: Math.ceil(SAMPLE_TARGET_MS / 1000),
+        message: "Pulse el botón blanco, coloque el dedo y espere…",
+      });
 
       const sample = await new Promise((resolve) => {
         const timer = setTimeout(() => {
@@ -257,6 +277,26 @@ async function readOnce(maxMs = 35000) {
           port.write(START_CMD);
           port.write(KEEP_CMD);
         }, 700);
+
+        const tickProgress = setInterval(() => {
+          if (!window.length) {
+            setLiveProgress({
+              busy: true,
+              hasSignal: false,
+              remainingSeconds: Math.ceil(SAMPLE_TARGET_MS / 1000),
+              message: "Pulse el botón blanco, coloque el dedo y espere…",
+            });
+            return;
+          }
+          const left = remainingSampleSeconds(window);
+          const last = window[window.length - 1];
+          setLiveProgress({
+            busy: true,
+            hasSignal: true,
+            remainingSeconds: left,
+            message: `Dedo detectado · SpO₂ ${last.spo2}% · FC ${last.hr}`,
+          });
+        }, 250);
 
         const onData = (chunk) => {
           bytes += chunk.length;
@@ -276,6 +316,14 @@ async function readOnce(maxMs = 35000) {
               );
             }
           }
+          const left = remainingSampleSeconds(window, now);
+          const last = window[window.length - 1];
+          setLiveProgress({
+            busy: true,
+            hasSignal: true,
+            remainingSeconds: left,
+            message: `Dedo detectado · SpO₂ ${last.spo2}% · FC ${last.hr}`,
+          });
           const stable = stableOf(window);
           if (stable) {
             cleanup();
@@ -292,6 +340,7 @@ async function readOnce(maxMs = 35000) {
         const cleanup = () => {
           clearTimeout(timer);
           clearInterval(ping);
+          clearInterval(tickProgress);
           port.off("data", onData);
         };
 
@@ -353,6 +402,26 @@ function sendJson(res, status, body) {
 }
 
 let readBusy = false;
+/** Estado en vivo para GET /progress (conteo de muestra en el kiosco). */
+let liveProgress = {
+  busy: false,
+  message: "",
+  remainingSeconds: null,
+  hasSignal: false,
+};
+
+function setLiveProgress(patch) {
+  liveProgress = { ...liveProgress, ...patch };
+}
+
+function clearLiveProgress() {
+  liveProgress = {
+    busy: false,
+    message: "",
+    remainingSeconds: null,
+    hasSignal: false,
+  };
+}
 
 const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") {
@@ -362,6 +431,17 @@ const server = http.createServer(async (req, res) => {
   }
 
   const url = new URL(req.url || "/", `http://${HOST}:${PORT}`);
+
+  if (req.method === "GET" && url.pathname === "/progress") {
+    sendJson(res, 200, {
+      ok: true,
+      busy: liveProgress.busy || readBusy,
+      message: liveProgress.message || "",
+      remainingSeconds: liveProgress.remainingSeconds,
+      hasSignal: liveProgress.hasSignal === true,
+    });
+    return;
+  }
 
   if (req.method === "GET" && url.pathname === "/health") {
     const ports = await SerialPort.list();
@@ -392,6 +472,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     readBusy = true;
+    setLiveProgress({
+      busy: true,
+      hasSignal: false,
+      remainingSeconds: Math.ceil(SAMPLE_TARGET_MS / 1000),
+      message: "Contactando oxímetro…",
+    });
     try {
       const usbPort = await pickPort();
       if (!usbPort) {
@@ -406,6 +492,12 @@ const server = http.createServer(async (req, res) => {
       console.log(
         `[read] OK SpO2=${sample.spo2} FC=${sample.hr} @ ${sample.port || sample.baudRate} bytes=${sample.bytes}`,
       );
+      setLiveProgress({
+        busy: false,
+        hasSignal: true,
+        remainingSeconds: 0,
+        message: `Listo: SpO₂ ${sample.spo2}% · FC ${sample.hr}`,
+      });
       sendJson(res, 200, {
         ok: true,
         oxygenSaturation: sample.spo2,
@@ -428,6 +520,7 @@ const server = http.createServer(async (req, res) => {
       });
     } finally {
       readBusy = false;
+      clearLiveProgress();
     }
     return;
   }
@@ -440,6 +533,7 @@ server.listen(PORT, HOST, async () => {
   console.log(`CMS50D+ bridge listo en http://${HOST}:${PORT}`);
   console.log(`Puerto preferido: ${path || "(ninguno)"}`);
   console.log("Health: GET /health");
+  console.log("Progreso: GET /progress");
   console.log("Leer:   POST /read");
   console.log("Deja esta ventana ABIERTA. En Chrome permite 'red local' / local network si lo pide.");
 });
