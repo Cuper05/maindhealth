@@ -5,7 +5,11 @@ import { BrandLogo } from "@/components/BrandLogo";
 import { StationAutoPrintWatcher } from "@/components/station/StationAutoPrintWatcher";
 import { STATION_CONSENT_TEXT } from "@/lib/station/copy";
 import type { KioskStep } from "@/lib/db/schema/station-kiosk";
-import { readStationOximeter } from "@/lib/kiosk/station-oximeter";
+import {
+  OXIMETER_SAMPLE_SECONDS,
+  oximeterWaitHint,
+  readStationOximeter,
+} from "@/lib/kiosk/station-oximeter";
 import {
   readStationEcg,
   confirmStationEcgDone,
@@ -365,6 +369,8 @@ export function PatientKioskWizard() {
   const [busy, setBusy] = useState(false);
   const [oxygenStatus, setOxygenStatus] = useState<string>("");
   const [oxygenCapturing, setOxygenCapturing] = useState(false);
+  /** Segundos restantes de la muestra del oxímetro (conteo en pantalla). */
+  const [oxygenRemainingSec, setOxygenRemainingSec] = useState<number | null>(null);
   const oxygenCaptureLock = useRef(false);
   const [scaleStatus, setScaleStatus] = useState<string>("");
   const [scaleCapturing, setScaleCapturing] = useState(false);
@@ -1068,6 +1074,7 @@ export function PatientKioskWizard() {
       setDeviceStatus("idle");
       setOxygenStatus("");
       setOxygenCapturing(false);
+      setOxygenRemainingSec(null);
       setScaleStatus("");
       setScaleCapturing(false);
       setBpStatus("");
@@ -1605,12 +1612,23 @@ export function PatientKioskWizard() {
   const captureOximeter = useCallback(async () => {
     if (oxygenCaptureLock.current) return;
     oxygenCaptureLock.current = true;
+    const epoch = flowEpochRef.current;
     setError(null);
     setOxygenCapturing(true);
+    setOxygenRemainingSec(OXIMETER_SAMPLE_SECONDS);
     setDeviceStatus("reading");
-    setOxygenStatus("Pulse el botón blanco del oxímetro, coloque el dedo y espere…");
+    setOxygenStatus(
+      `Pulse el botón blanco del oxímetro, coloque el dedo y espere… ${oximeterWaitHint(OXIMETER_SAMPLE_SECONDS)}`,
+    );
     try {
-      const sample = await readStationOximeter((msg) => setOxygenStatus(msg));
+      const sample = await readStationOximeter((progress) => {
+        if (flowEpochRef.current !== epoch) return;
+        if (progress.remainingSeconds != null) {
+          setOxygenRemainingSec(progress.remainingSeconds);
+        }
+        if (progress.message) setOxygenStatus(progress.message);
+      });
+      if (flowEpochRef.current !== epoch) return;
       const spo2 = sample.spo2;
       const hr = sample.hr;
       if (spo2 == null || hr == null) {
@@ -1624,16 +1642,22 @@ export function PatientKioskWizard() {
       };
       setVitalsDraft((prev) => ({ ...prev, ...patch }));
       await kioskApi.patchVitals(patch, "done");
+      if (flowEpochRef.current !== epoch) return;
       setDeviceStatus("done");
+      setOxygenRemainingSec(null);
       setOxygenStatus(`SpO₂ ${spo2}% · FC ${hr} lpm`);
     } catch (err) {
+      if (flowEpochRef.current !== epoch) return;
       setDeviceStatus("retry");
       const msg = err instanceof Error ? err.message : "No se pudo leer el oxímetro";
       setOxygenStatus(msg);
       setError(msg);
     } finally {
-      setOxygenCapturing(false);
-      oxygenCaptureLock.current = false;
+      if (flowEpochRef.current === epoch) {
+        setOxygenCapturing(false);
+        setOxygenRemainingSec(null);
+        oxygenCaptureLock.current = false;
+      }
     }
   }, []);
 
@@ -1850,6 +1874,7 @@ export function PatientKioskWizard() {
       return;
     }
     setOxygenCapturing(false);
+    setOxygenRemainingSec(null);
     setDeviceStatus("idle");
     setOxygenStatus("Pulsa el botón verde «Leer oxímetro ahora».");
   }, [step, vitalsDraft.oxygenSaturation]);
@@ -2027,6 +2052,7 @@ export function PatientKioskWizard() {
       setDeviceStatus("idle");
       setOxygenStatus("");
       setOxygenCapturing(false);
+      setOxygenRemainingSec(null);
       setScaleStatus("");
       setScaleCapturing(false);
       setBpStatus("");
@@ -3268,7 +3294,12 @@ export function PatientKioskWizard() {
           totalSteps={5}
           title="Oxigenación y pulso"
           instruction=""
-          steps={[...OXYGEN_VOICE_STEPS]}
+          steps={OXYGEN_VOICE_STEPS.map((line, index) => {
+            // "Espere a que la máquina muestre el resultado."
+            if (index !== 4 || !oxygenCapturing || oxygenRemainingSec == null) return line;
+            const hint = oximeterWaitHint(oxygenRemainingSec);
+            return hint ? `${line} ${hint}` : line;
+          })}
           illustration="oxygen"
           deviceStatus={resolveVitalUiStatus(deviceStatus, Boolean(vitalsDraft.oxygenSaturation))}
           statusMessage={
@@ -3290,7 +3321,11 @@ export function PatientKioskWizard() {
           }
           onCapture={() => void captureOximeter()}
           captureLabel="Leer oxímetro ahora"
-          capturingLabel="Esperando lectura estable…"
+          capturingLabel={
+            oxygenRemainingSec != null && oxygenRemainingSec > 0
+              ? `Esperando… ${oxygenRemainingSec}s`
+              : "Esperando lectura estable…"
+          }
           captureHelp="Toque el botón verde, pulse el botón blanco del oxímetro, coloque el dedo y espere el resultado. No retire el dedo hasta ver el número."
           capturing={oxygenCapturing}
           onSimulate={() =>
@@ -3306,6 +3341,7 @@ export function PatientKioskWizard() {
             }
             setError(null);
             setOxygenStatus("");
+            setOxygenRemainingSec(null);
             setDeviceStatus("idle");
             await goToStep("temperature");
           }}
