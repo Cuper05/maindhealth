@@ -186,6 +186,23 @@ export async function registerKioskWalkIn(input: {
   });
 
   if (existing) {
+    const existingFirst = (existing.firstName || "").trim().toLowerCase();
+    const existingLast = (existing.lastNamePaternal || "").trim().toLowerCase();
+    const nameMatches =
+      existingFirst === firstName.toLowerCase() &&
+      existingLast === lastNamePaternal.toLowerCase();
+
+    // Correo/teléfono de OTRA persona: no silenciar el alta con el nombre viejo.
+    if (!nameMatches) {
+      const owner = formatPersonName(existing);
+      return {
+        ok: false as const,
+        error: `Ese correo o teléfono ya pertenece a «${owner}». Si es usted, use «Ya tengo expediente». Si es otra persona, escriba un correo y teléfono distintos.`,
+        code: "IDENTITY_COLLISION" as const,
+        existingPatientName: owner,
+      };
+    }
+
     if (username) {
       const [taken] = await db
         .select({ id: patientsTable.id })

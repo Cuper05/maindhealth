@@ -1228,10 +1228,19 @@ export function PatientKioskWizard() {
       setStep("waiting");
       return;
     }
+    // Tras el pago no debe quedar paciente de una atención cancelada anterior.
+    setPatient(null);
+    setAppointment(null);
+    setAppointmentId(null);
+    setDataConfirmed(false);
     setIdMode("choose");
     setPatientType("new");
     setRegPage(1);
-    await goToStep("identification");
+    await goToStep("identification", {
+      patientId: null,
+      appointmentId: null,
+      patientType: "new",
+    });
   }
 
   /** Pago real con tarjeta: genera Checkout + QR para pagar en el celular (sin teclado en el kiosco). */
@@ -2092,7 +2101,13 @@ export function PatientKioskWizard() {
   return (
     <KioskShell
       step={step}
-      patientName={step === "welcome" ? undefined : patient?.name}
+      patientName={
+        // Solo mostrar nombre cuando ya hay identidad confirmada de ESTA atención.
+        // Evita que un paciente cancelado quede en el header durante alta/pago.
+        patient && dataConfirmed && step !== "welcome" && step !== "service" && step !== "payment"
+          ? patient.name
+          : undefined
+      }
       deviceStatus={deviceStatus}
       vitalsDraft={vitalsDraft}
       showVitalsPanel={showVitalsPanel}
@@ -2476,6 +2491,11 @@ export function PatientKioskWizard() {
                     setPatientType("new");
                     setRegPage(1);
                     setIdMode("new");
+                    // Quitar del header cualquier paciente de una consulta cancelada.
+                    setPatient(null);
+                    setAppointment(null);
+                    setAppointmentId(null);
+                    setDataConfirmed(false);
                     const paidEmail = receiptEmail.trim().toLowerCase();
                     // Alta limpia: no reutilizar nombre/datos de un paciente anterior.
                     setRegistrationDraft({
